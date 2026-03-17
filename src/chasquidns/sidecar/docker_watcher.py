@@ -14,6 +14,8 @@ from ..models import DnsRecord, RecordSource, RecordType
 
 log = structlog.get_logger(component="docker_watcher")
 
+_POLL_INTERVAL = 1
+
 
 class DockerWatcher:
     def __init__(
@@ -29,6 +31,7 @@ class DockerWatcher:
         self._on_change = on_change
         self._client: docker.DockerClient | None = None
         self._records: dict[str, list[DnsRecord]] = {}  # container_id → records
+        self._stop_event = asyncio.Event()
 
     def _get_client(self) -> docker.DockerClient:
         if self._client is None:
@@ -96,74 +99,53 @@ class DockerWatcher:
 
         return records
 
-    async def _scan_all(self) -> None:
-        """Full scan of all containers."""
+    async def _scan(self) -> list[DnsRecord]:
+        """Scan all running containers and return DNS records."""
         client = self._get_client()
         loop = asyncio.get_running_loop()
-        containers = await loop.run_in_executor(None, lambda: client.containers.list(all=False))
+        containers = await loop.run_in_executor(
+            None, lambda: client.containers.list(all=False)
+        )
 
-        self._records.clear()
+        new_records: dict[str, list[DnsRecord]] = {}
         for container in containers:
             records = self._parse_container(container)
             if records:
-                self._records[container.id] = records
+                new_records[container.id] = records
 
-        all_records = [r for recs in self._records.values() for r in recs]
-        log.info("full scan complete", containers=len(containers), records=len(all_records))
-        await self._on_change(all_records)
+        self._records = new_records
+        return [r for recs in self._records.values() for r in recs]
 
-    async def _watch_events(self) -> None:
-        """Watch Docker events for container start/stop/die.
-
-        The Docker events generator is blocking — each next() call blocks until
-        an event arrives. We run the blocking iteration in a thread executor to
-        avoid freezing the asyncio event loop.
-        """
-        client = self._get_client()
-        loop = asyncio.get_running_loop()
-
-        events = await loop.run_in_executor(
-            None,
-            lambda: client.events(
-                decode=True,
-                filters={"type": "container", "event": ["start", "stop", "die"]},
-            ),
-        )
-
-        while True:
-            # Each next() on the generator blocks until a Docker event arrives.
-            # Run it in an executor so the event loop stays responsive.
-            event = await loop.run_in_executor(None, lambda: next(events, None))
-            if event is None:
-                log.warning("docker event stream ended")
-                break
-
-            action = event.get("Action", "")
-            container_id = event.get("id", "")
-
-            if action == "start":
-                try:
-                    container = await loop.run_in_executor(
-                        None, lambda cid=container_id: client.containers.get(cid)
-                    )
-                    records = self._parse_container(container)
-                    if records:
-                        self._records[container_id] = records
-                    else:
-                        # Container started but has no dns-sync records — remove stale
-                        self._records.pop(container_id, None)
-                    log.info("container started", container=container.name, records=len(records))
-                except docker.errors.NotFound:
-                    continue
-            elif action in ("stop", "die"):
-                removed = self._records.pop(container_id, None)
-                if removed:
-                    log.info("container stopped", container_id=container_id[:12])
-
-            all_records = [r for recs in self._records.values() for r in recs]
-            await self._on_change(all_records)
+    def close(self) -> None:
+        """Signal the watcher to stop."""
+        self._stop_event.set()
 
     async def run(self) -> None:
-        """Start with full scan, then watch events."""
-        await self._scan_all()
-        await self._watch_events()
+        """Poll Docker for container changes."""
+        all_records = await self._scan()
+        log.info("initial scan complete", records=len(all_records))
+        await self._on_change(all_records)
+
+        prev_key = {(r.domain, r.target) for r in all_records}
+
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=_POLL_INTERVAL
+                )
+                break  # stop requested
+            except asyncio.TimeoutError:
+                pass
+
+            try:
+                all_records = await self._scan()
+            except Exception:
+                log.exception("docker scan failed")
+                continue
+
+            # Only notify on change (compare domain+target pairs)
+            key = {(r.domain, r.target) for r in all_records}
+            if key != prev_key:
+                log.info("containers changed", records=len(all_records))
+                prev_key = key
+                await self._on_change(all_records)

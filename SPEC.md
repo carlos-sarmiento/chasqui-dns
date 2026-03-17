@@ -53,15 +53,18 @@ Multiple servers are supported — sidecars can report to N servers simultaneous
 **Purpose:** Discover DNS records and report them to servers.
 
 **Record Sources:**
+
 1. **Docker socket** — watches container events in real-time (start/stop/die), no polling. On startup, does a full container list to seed initial state.
 2. **Config file** — static/additional DNS records defined in YAML config. Hot-reloaded on file change (via inotify/watchdog).
 
 **Reporting:**
+
 - Pushes full record set to all configured servers on every change
 - Periodic full sync as a heartbeat (configurable interval, default 30s)
 - Includes host identity metadata (hostname, IP) with each report
 
 **Docker Label Convention (unchanged from V1):**
+
 - `dns-sync.enable=true` — opt-in for DNS registration
 - `dns-sync.domains=foo.example.com,bar.example.com` — comma-separated domain list
 - `dns-sync.service_name=myservice` — optional service name override
@@ -82,12 +85,14 @@ Label prefix: `dns-sync.` (matches V1 exactly).
 **Purpose:** Aggregate records from sidecars, serve DNS, run plugins.
 
 **Components:**
+
 1. **Sidecar Listener** — accepts connections from sidecars, maintains per-host record sets
 2. **Record Store** — in-memory aggregation of all records across all sidecars, with host-level staleness detection
 3. **Plugin System** — processes the aggregated record set
 4. **Web UI** — displays all registered records with their source host
 
 **Staleness:**
+
 - If a sidecar hasn't reported in `stale_after` seconds (default: 90s, 3× heartbeat), its records are marked stale but kept
 - If a sidecar hasn't reported in `remove_after` seconds (default: 300s), its records are removed
 - Web UI shows stale/healthy status per sidecar
@@ -101,6 +106,7 @@ HTTP/REST with JSON payloads. Simple, debuggable, no exotic dependencies.
 ### Endpoints (Server)
 
 **`POST /api/v1/report`** — Sidecar pushes its full record set
+
 ```json
 {
   "host_id": "docker1.hosts.lan.example",
@@ -169,7 +175,9 @@ class ChasquiPlugin(ABC):
 ### Included Plugins
 
 #### `dnsserver`
+
 Full-featured DNS server. Carries forward from V1:
+
 - Configurable listen port
 - Upstream DNS forwarding (IP + port)
 - Forward unmatched queries
@@ -180,9 +188,11 @@ Full-featured DNS server. Carries forward from V1:
 - HTTPS record → empty response
 
 #### `dns_zone_file`
+
 Writes a formatted zone file on record changes. Change detection before writes.
 
 #### `print_all_labels`
+
 Debug plugin — dumps all labels to file or stdout. Optional run-once mode.
 
 ## Web UI
@@ -190,6 +200,7 @@ Debug plugin — dumps all labels to file or stdout. Optional run-once mode.
 Lightweight web UI served by the server process (same port or separate config).
 
 **Features:**
+
 - List all DNS records across all sidecars
 - Group by host, sort by domain
 - Show record type (A/CNAME), target, source (docker/config), container name

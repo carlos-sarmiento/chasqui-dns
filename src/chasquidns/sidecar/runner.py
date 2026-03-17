@@ -31,6 +31,7 @@ class SidecarRunner:
             on_change=self._on_config_reload,
         )
         self._change_event = asyncio.Event()
+        self._stop_event = asyncio.Event()
 
     def _load_static_records(self) -> list[DnsRecord]:
         if not self._config.static_records:
@@ -74,6 +75,11 @@ class SidecarRunner:
             records = self._all_records()
             await self._reporter.send_report(records)
 
+    def stop(self) -> None:
+        """Request graceful shutdown."""
+        self._stop_event.set()
+        self._docker_watcher.close()
+
     async def run(self) -> None:
         log.info("sidecar starting", host_id=self._config.host_id)
 
@@ -90,11 +96,17 @@ class SidecarRunner:
                 )
             )
 
+        # Wait until stop is requested or a task fails
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        all_tasks = tasks + [stop_task]
+        done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
+
+        log.info("sidecar shutting down")
+        self._docker_watcher.close()
+        for t in tasks:
+            t.cancel()
+        await asyncio.wait(tasks, timeout=3)
         try:
-            await asyncio.gather(*tasks)
-        except asyncio.CancelledError:
-            log.info("sidecar shutting down")
-            for t in tasks:
-                t.cancel()
-        finally:
-            await self._reporter.close()
+            await asyncio.wait_for(self._reporter.close(), timeout=2)
+        except (asyncio.TimeoutError, Exception):
+            pass
