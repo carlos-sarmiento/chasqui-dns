@@ -7,24 +7,24 @@
 
 ```
 ┌─────────────┐  ┌─────────────┐  ┌─────────────┐
-│  Host A      │  │  Host B      │  │  Host C      │
-│  (sidecar)   │  │  (sidecar)   │  │  (sidecar)   │
-│              │  │              │  │              │
-│ Docker sock  │  │ Docker sock  │  │ Docker sock  │
-└──────┬───────┘  └──────┬───────┘  └──────┬───────┘
-       │                 │                 │
-       └────────── HTTP/REST ──────────────┘
-                    │
-          ┌─────────▼──────────┐
-          │  ChasquiDNS Server │
-          │                    │
-          │  Record Store      │
-          │  Plugin System     │
-          │  ├─ DNS Server     │
-          │  ├─ Zone File      │
-          │  └─ Print Labels   │
-          │  Web UI            │
-          └────────────────────┘
+│    HostA    │  │    HostB    │  │    HostC    │
+│  (sidecar)  │  │  (sidecar)  │  │  (sidecar)  │
+│             │  │             │  │             │
+│ Docker sock │  │ Docker sock │  │ Docker sock │
+└──────┬──────┘  └──────┬──────┘  └──────┬──────┘
+       │                │                │
+       └─────────── HTTP/REST ───────────┘
+                        │
+              ┌─────────▼──────────┐
+              │  ChasquiDNS Server │
+              │                    │
+              │  Record Store      │
+              │  Plugin System     │
+              │  ├─ DNS Server     │
+              │  ├─ Zone File      │
+              │  └─ Print Labels   │
+              │  Web UI            │
+              └────────────────────┘
 ```
 
 ## How It Works
@@ -160,7 +160,3 @@ No container label changes required — `dns-sync.*` labels work as-is.
 pip install -e .
 chasquidns -c example-config-server.yml
 ```
-
-## License
-
-MIT
