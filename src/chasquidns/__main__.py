@@ -63,7 +63,10 @@ def main() -> None:
     # shutdown via the asyncio signal handler in async_main.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
-    asyncio.run(async_main(config))
+    try:
+        asyncio.run(async_main(config))
+    except SystemExit:
+        pass
 
 
 if __name__ == "__main__":

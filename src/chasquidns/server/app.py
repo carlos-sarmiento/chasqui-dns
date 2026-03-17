@@ -7,6 +7,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import logging
+
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -109,11 +111,16 @@ def create_app(config: ServerConfig) -> FastAPI:
 
 
 async def start_server(app: FastAPI, config: ServerConfig) -> None:
+    # Suppress uvicorn's own logging — we use structlog
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        logging.getLogger(name).setLevel(logging.CRITICAL)
+
     uvi_config = uvicorn.Config(
         app,
         host=config.listen.api_bind,
         port=config.listen.api_port,
-        log_level=config.log_level,
+        log_level="critical",
+        access_log=False,
     )
     server = uvicorn.Server(uvi_config)
     await server.serve()

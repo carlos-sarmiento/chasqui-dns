@@ -13,7 +13,7 @@ ChasquiDNS is a single Docker image that operates in one of two modes:
 ## Architecture
 
 ```
-┌─────────────┐  ┌─────────────┐  ┌─────────────┐
+┌──────────────┐  ┌──────────────┐  ┌──────────────┐
 │  Host A      │  │  Host B      │  │  Host C      │
 │  (sidecar)   │  │  (sidecar)   │  │  (sidecar)   │
 │              │  │              │  │              │
@@ -21,27 +21,27 @@ ChasquiDNS is a single Docker image that operates in one of two modes:
 │ + config     │  │ + config     │  │ + config     │
 └──────┬───────┘  └──────┬───────┘  └──────┬───────┘
        │                 │                 │
-       │    gRPC / WebSocket / HTTP        │
-       └────────────┬────┘─────────────────┘
-                    │
-          ┌─────────▼──────────┐
-          │  ChasquiDNS Server │
-          │                    │
-          │  ┌──────────────┐  │
-          │  │ Record Store  │  │
-          │  └──────┬───────┘  │
-          │         │          │
-          │  ┌──────▼───────┐  │
-          │  │ Plugin System │  │
-          │  │ - DNS Server  │  │
-          │  │ - Zone File   │  │
-          │  │ - Print Labels│  │
-          │  └──────────────┘  │
-          │                    │
-          │  ┌──────────────┐  │
-          │  │ Web UI        │  │
-          │  └──────────────┘  │
-          └────────────────────┘
+       │.     gRPC / WebSocket / HTTP      │
+       └─────────────────┬─────────────────┘
+                         │
+             ┌───────────▼─────────┐
+             │  ChasquiDNS Server  │
+             │                     │
+             │  ┌────────────────┐ │
+             │  │  Record Store  │ │
+             │  └────────┬───────┘ │
+             │           │         │
+             │  ┌────────▼───────┐ │
+             │  │ Plugin System  │ │
+             │  │ - DNS Server   │ │
+             │  │ - Zone File    │ │
+             │  │ - Print Labels │ │
+             │  └────────────────┘ │
+             │                     │
+             │  ┌────────────────┐ │
+             │  │ Web UI         │ │
+             │  └────────────────┘ │
+             └─────────────────────┘
 ```
 
 Multiple servers are supported — sidecars can report to N servers simultaneously.
