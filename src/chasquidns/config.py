@@ -64,14 +64,6 @@ class PluginsConfig(BaseModel):
         return self
 
 
-class OpenObserveConfig(BaseModel):
-    instance_host: str
-    url: str
-    stream: str
-    username: str
-    password: str
-
-
 class ServerConfig(BaseModel):
     mode: str
     log_level: str
@@ -79,7 +71,6 @@ class ServerConfig(BaseModel):
     auth: AuthConfig
     staleness: StalenessConfig
     plugins: PluginsConfig
-    open_observe: OpenObserveConfig | None = None
 
 
 # ── Sidecar config ─────────────────────────────────────────────────
@@ -110,7 +101,6 @@ class SidecarConfig(BaseModel):
     servers: list[ServerTarget]
     heartbeat_interval: int
     static_records: list[StaticRecord] | None = None
-    open_observe: OpenObserveConfig | None = None
 
     @field_validator("servers")
     @classmethod

@@ -8,7 +8,7 @@ import signal
 import sys
 
 from .config import ServerConfig, SidecarConfig, load_config
-from .log import get_logger, setup_logging, shutdown_log_shipping, start_log_shipping
+from .log import get_logger, setup_logging
 
 
 async def run_server(config: ServerConfig) -> None:
@@ -32,8 +32,6 @@ async def run_sidecar(config: SidecarConfig) -> None:
 
 
 async def async_main(config: ServerConfig | SidecarConfig) -> None:
-    await start_log_shipping()
-
     loop = asyncio.get_running_loop()
     stop_event = asyncio.Event()
 
@@ -53,7 +51,7 @@ async def async_main(config: ServerConfig | SidecarConfig) -> None:
         except asyncio.CancelledError:
             pass
     finally:
-        await shutdown_log_shipping()
+        pass
 
 
 def main() -> None:
@@ -62,8 +60,7 @@ def main() -> None:
     args = parser.parse_args()
 
     config = load_config(args.config)
-    oo = config.open_observe.model_dump() if config.open_observe else None
-    setup_logging(level=config.log_level, openobserve_config=oo)
+    setup_logging(level=config.log_level)
 
     log = get_logger("main")
     log.info("ChasquiDNS starting", mode=config.mode)
