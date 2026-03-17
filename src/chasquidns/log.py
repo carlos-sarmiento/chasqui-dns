@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import atexit
-import json
+import logging
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -14,6 +13,15 @@ import structlog
 
 
 _openobserve_sink: OpenObserveSink | None = None
+
+# Map string level names to stdlib logging levels
+_LOG_LEVELS: dict[str, int] = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+    "critical": logging.CRITICAL,
+}
 
 
 class OpenObserveSink:
@@ -100,11 +108,11 @@ def setup_logging(level: str = "info", openobserve_config: dict[str, Any] | None
         structlog.dev.ConsoleRenderer(),
     ]
 
+    log_level = _LOG_LEVELS.get(level.lower(), logging.INFO)
+
     structlog.configure(
         processors=processors,
-        wrapper_class=structlog.make_filtering_bound_logger(
-            getattr(structlog, level.upper(), structlog.INFO) if hasattr(structlog, level.upper()) else 20
-        ),
+        wrapper_class=structlog.make_filtering_bound_logger(log_level),
         context_class=dict,
         logger_factory=structlog.PrintLoggerFactory(),
         cache_logger_on_first_use=True,

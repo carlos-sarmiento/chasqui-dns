@@ -7,10 +7,11 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
+import yaml
 from watchdog.events import FileModifiedEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
-from ..config import SidecarConfig, load_config
+from ..config import SidecarConfig
 from ..log import get_logger
 
 log = get_logger("config_watcher")
@@ -35,7 +36,12 @@ class ConfigWatcher:
         self._observer: Observer | None = None
 
     async def watch(self, config_path: str, current_config: SidecarConfig) -> None:
-        """Watch config file for changes and reload."""
+        """Watch config file for changes and reload.
+
+        On reload failure, logs the error and keeps the old config.
+        Does NOT call load_config() which sys.exit()s on error — instead
+        does its own safe YAML parse + Pydantic validation.
+        """
         loop = asyncio.get_running_loop()
         changed = asyncio.Event()
 
@@ -56,11 +62,12 @@ class ConfigWatcher:
                 # Debounce — wait a bit for writes to settle
                 await asyncio.sleep(0.5)
                 try:
-                    new_config = load_config(config_path)
-                    if isinstance(new_config, SidecarConfig):
-                        await self._on_change(new_config)
+                    raw = yaml.safe_load(p.read_text()) or {}
+                    new_config = SidecarConfig(**raw)
+                    await self._on_change(new_config)
+                    log.info("config reloaded successfully")
                 except Exception as e:
-                    log.error("config reload failed", error=str(e))
+                    log.error("config reload failed, keeping old config", error=str(e))
         finally:
             if self._observer:
                 self._observer.stop()

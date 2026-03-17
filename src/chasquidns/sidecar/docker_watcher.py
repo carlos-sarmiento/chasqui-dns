@@ -82,9 +82,6 @@ class DockerWatcher:
 
         records: list[DnsRecord] = []
         for domain in domains:
-            # If domain equals host_id, it's an A record; otherwise CNAME
-            # (V1 logic: UseAddressRecords determines this, but in sidecar mode
-            # the target is always the host_id as a CNAME target)
             record = DnsRecord(
                 domain=domain,
                 record_type=RecordType.CNAME,
@@ -116,19 +113,31 @@ class DockerWatcher:
         await self._on_change(all_records)
 
     async def _watch_events(self) -> None:
-        """Watch Docker events for container start/stop/die."""
+        """Watch Docker events for container start/stop/die.
+
+        The Docker events generator is blocking — each next() call blocks until
+        an event arrives. We run the blocking iteration in a thread executor to
+        avoid freezing the asyncio event loop.
+        """
         client = self._get_client()
         loop = asyncio.get_running_loop()
 
-        def _event_stream():
-            return client.events(
+        events = await loop.run_in_executor(
+            None,
+            lambda: client.events(
                 decode=True,
                 filters={"type": "container", "event": ["start", "stop", "die"]},
-            )
+            ),
+        )
 
-        events = await loop.run_in_executor(None, _event_stream)
+        while True:
+            # Each next() on the generator blocks until a Docker event arrives.
+            # Run it in an executor so the event loop stays responsive.
+            event = await loop.run_in_executor(None, lambda: next(events, None))
+            if event is None:
+                log.warning("docker event stream ended")
+                break
 
-        for event in events:
             action = event.get("Action", "")
             container_id = event.get("id", "")
 
@@ -140,12 +149,15 @@ class DockerWatcher:
                     records = self._parse_container(container)
                     if records:
                         self._records[container_id] = records
+                    else:
+                        # Container started but has no dns-sync records — remove stale
+                        self._records.pop(container_id, None)
                     log.info("container started", container=container.name, records=len(records))
                 except docker.errors.NotFound:
                     continue
             elif action in ("stop", "die"):
-                if container_id in self._records:
-                    del self._records[container_id]
+                removed = self._records.pop(container_id, None)
+                if removed:
                     log.info("container stopped", container_id=container_id[:12])
 
             all_records = [r for recs in self._records.values() for r in recs]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from ..config import SidecarConfig
 from ..log import get_logger
@@ -32,6 +33,8 @@ class SidecarRunner:
         self._change_event = asyncio.Event()
 
     def _load_static_records(self) -> list[DnsRecord]:
+        if not self._config.static_records:
+            return []
         return [
             DnsRecord(
                 domain=sr.domain,
@@ -79,9 +82,6 @@ class SidecarRunner:
             asyncio.create_task(self._report_loop()),
         ]
 
-        # Only start config watcher if we have a config file path
-        config_path = None
-        import os
         config_path = os.environ.get("CHASQUI_CONFIG", "config.yml")
         if config_path:
             tasks.append(
@@ -96,3 +96,5 @@ class SidecarRunner:
             log.info("sidecar shutting down")
             for t in tasks:
                 t.cancel()
+        finally:
+            await self._reporter.close()

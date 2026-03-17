@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Coroutine
+from datetime import datetime, timezone
 from typing import Any
 
 from ..models import DnsRecord, HostReport, HostStatus
@@ -15,22 +16,23 @@ class RecordStore:
 
     def __init__(
         self,
-        stale_after: int = 90,
-        remove_after: int = 300,
+        stale_after: int,
+        remove_after: int,
         on_change: Callable[[], Coroutine[Any, Any, None]] | None = None,
     ) -> None:
         self._stale_after = stale_after
         self._remove_after = remove_after
         self._on_change = on_change
         self._lock = asyncio.Lock()
-        # host_id → (last_seen_monotonic, host_ip, records)
-        self._hosts: dict[str, tuple[float, str, list[DnsRecord]]] = {}
+        # host_id → (last_seen_monotonic, last_seen_wall, host_ip, records)
+        self._hosts: dict[str, tuple[float, datetime, str, list[DnsRecord]]] = {}
 
     async def update(self, report: HostReport) -> None:
         """Process a sidecar report — replace that host's record set."""
         async with self._lock:
             self._hosts[report.host_id] = (
                 time.monotonic(),
+                datetime.now(timezone.utc),
                 report.host_ip,
                 list(report.records),
             )
@@ -42,7 +44,7 @@ class RecordStore:
         await self._prune()
         async with self._lock:
             records: list[DnsRecord] = []
-            for _, (_, _, host_records) in self._hosts.items():
+            for _, (_, _, _, host_records) in self._hosts.items():
                 records.extend(host_records)
             return records
 
@@ -52,8 +54,8 @@ class RecordStore:
         now = time.monotonic()
         async with self._lock:
             result: list[HostStatus] = []
-            for host_id, (last_seen, host_ip, records) in self._hosts.items():
-                age = now - last_seen
+            for host_id, (last_seen_mono, last_seen_wall, host_ip, records) in self._hosts.items():
+                age = now - last_seen_mono
                 if age > self._stale_after:
                     status = "stale"
                 else:
@@ -62,6 +64,7 @@ class RecordStore:
                     HostStatus(
                         host_id=host_id,
                         host_ip=host_ip,
+                        last_seen=last_seen_wall,
                         record_count=len(records),
                         status=status,
                     )
@@ -75,7 +78,7 @@ class RecordStore:
         async with self._lock:
             to_remove = [
                 hid
-                for hid, (last_seen, _, _) in self._hosts.items()
+                for hid, (last_seen, _, _, _) in self._hosts.items()
                 if now - last_seen > self._remove_after
             ]
             for hid in to_remove:

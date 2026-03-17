@@ -23,8 +23,8 @@ class PrintLabelsPlugin(ChasquiPlugin):
         self._has_run: bool = False
 
     async def configure(self, config: dict) -> None:
-        self._target_file = config.get("target_file", "")
-        self._run_once = config.get("run_once", False)
+        self._target_file = config["target_file"]
+        self._run_once = config["run_once"]
         log.info("print labels plugin configured", target=self._target_file or "stdout", run_once=self._run_once)
 
     async def process_records(self, records: list[DnsRecord]) -> None:

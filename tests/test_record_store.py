@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -67,7 +68,9 @@ class TestRecordStore:
         await store.update(report)
 
         # Artificially age the entry past stale_after (5s)
-        store._hosts["h1"] = (time.monotonic() - 7, "", store._hosts["h1"][2])
+        # Tuple: (monotonic, wall_time, ip, records)
+        _, wall, ip, recs = store._hosts["h1"]
+        store._hosts["h1"] = (time.monotonic() - 7, wall, ip, recs)
         hosts = await store.get_hosts()
         assert len(hosts) == 1
         assert hosts[0].status == "stale"
@@ -78,7 +81,8 @@ class TestRecordStore:
         on_change.reset_mock()
 
         # Age past remove_after (10s)
-        store._hosts["h1"] = (time.monotonic() - 15, "", store._hosts["h1"][2])
+        _, wall, ip, recs = store._hosts["h1"]
+        store._hosts["h1"] = (time.monotonic() - 15, wall, ip, recs)
         records = await store.get_all_records()
         assert len(records) == 0
         on_change.assert_awaited_once()  # on_change fires for prune
@@ -90,13 +94,23 @@ class TestRecordStore:
         await store.update(r2)
 
         # Only age h1 past remove_after
-        store._hosts["h1"] = (time.monotonic() - 15, "", store._hosts["h1"][2])
+        _, wall, ip, recs = store._hosts["h1"]
+        store._hosts["h1"] = (time.monotonic() - 15, wall, ip, recs)
         records = await store.get_all_records()
         assert len(records) == 1
         assert records[0].domain == "b.com"
 
+    async def test_get_hosts_returns_real_timestamps(self, store: RecordStore) -> None:
+        report = HostReport(host_id="h1", records=[DnsRecord(domain="a.com", record_type=RecordType.A, target="1.1.1.1")])
+        before = datetime.now(timezone.utc)
+        await store.update(report)
+        after = datetime.now(timezone.utc)
+        hosts = await store.get_hosts()
+        assert len(hosts) == 1
+        assert before <= hosts[0].last_seen <= after
+
     async def test_no_on_change_when_none(self) -> None:
-        store = RecordStore(on_change=None)
+        store = RecordStore(stale_after=5, remove_after=10, on_change=None)
         report = HostReport(host_id="h1", records=[DnsRecord(domain="a.com", record_type=RecordType.A, target="1.1.1.1")])
         await store.update(report)  # should not raise
         records = await store.get_all_records()

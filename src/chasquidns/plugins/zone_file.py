@@ -17,13 +17,13 @@ class ZoneFilePlugin(ChasquiPlugin):
         return "dns_zone_file"
 
     def __init__(self) -> None:
-        self._target_file: str = "/config/zones.txt"
+        self._target_file: str = ""
         self._allow_duplicates: bool = True
         self._last_content: str = ""
 
     async def configure(self, config: dict) -> None:
-        self._target_file = config.get("target_file", "/config/zones.txt")
-        self._allow_duplicates = config.get("allow_duplicates", True)
+        self._target_file = config["target_file"]
+        self._allow_duplicates = config["allow_duplicates"]
         log.info("zone file plugin configured", target=self._target_file)
 
     async def process_records(self, records: list[DnsRecord]) -> None:
