@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from dnslib import QTYPE, RCODE, RR, A, CNAME, DNSHeader, DNSQuestion, DNSRecord as DnsLibRecord
@@ -76,11 +76,11 @@ class TestQueryHandling:
 
     @pytest.fixture
     def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
-        transport = AsyncMock()
+        transport = MagicMock()
         plugin._transport = transport
         return transport
 
-    async def test_a_record_query(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_a_record_query(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         await plugin.process_records([
             DnsRecord(domain="app.example.com", record_type=RecordType.A, target="10.0.0.1", container_name="h/c"),
         ])
@@ -94,7 +94,7 @@ class TestQueryHandling:
         assert len(reply.rr) == 1
         assert str(reply.rr[0].rdata) == "10.0.0.1"
 
-    async def test_aaaa_returns_empty_noerror(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_aaaa_returns_empty_noerror(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         query = _build_query("anything.example.com", QTYPE.AAAA)
         await plugin._handle_query(query, ("127.0.0.1", 12345))
 
@@ -103,7 +103,7 @@ class TestQueryHandling:
         assert reply.header.rcode == RCODE.NOERROR
         assert len(reply.rr) == 0
 
-    async def test_https_returns_empty_noerror(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_https_returns_empty_noerror(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         query = _build_query("anything.example.com", QTYPE_HTTPS)
         await plugin._handle_query(query, ("127.0.0.1", 12345))
 
@@ -112,7 +112,7 @@ class TestQueryHandling:
         assert reply.header.rcode == RCODE.NOERROR
         assert len(reply.rr) == 0
 
-    async def test_nxdomain_when_no_match_and_no_forward(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_nxdomain_when_no_match_and_no_forward(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         plugin._forward_unmatched = False
         query = _build_query("unknown.example.com", QTYPE.A)
         await plugin._handle_query(query, ("127.0.0.1", 12345))
@@ -121,7 +121,7 @@ class TestQueryHandling:
         reply = _parse_reply(reply_data)
         assert reply.header.rcode == RCODE.NXDOMAIN
 
-    async def test_multiple_a_records_returned(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_multiple_a_records_returned(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         await plugin.process_records([
             DnsRecord(domain="app.example.com", record_type=RecordType.A, target="10.0.0.1", container_name="h1/c"),
             DnsRecord(domain="app.example.com", record_type=RecordType.A, target="10.0.0.2", container_name="h2/c"),
@@ -142,12 +142,12 @@ class TestCnameFlattening:
 
     @pytest.fixture
     def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
-        transport = AsyncMock()
+        transport = MagicMock()
         plugin._transport = transport
         return transport
 
     async def test_flatten_cname_returns_a_with_original_domain(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """With flatten_cnames=True, CNAME should resolve to A records using the original query domain."""
         plugin._flatten_cnames = True
@@ -175,7 +175,7 @@ class TestCnameFlattening:
         assert str(reply.rr[0].rdata) == "192.168.1.10"
 
     async def test_no_flatten_returns_cname_plus_upstream(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """With flatten_cnames=False, response should include CNAME record + upstream A records."""
         plugin._flatten_cnames = False
@@ -205,7 +205,7 @@ class TestCnameFlattening:
         assert str(reply.rr[1].rdata) == "192.168.1.10"
 
     async def test_flatten_cname_no_upstream_ip(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """With no upstream configured, CNAME can't be resolved — should return NXDOMAIN."""
         plugin._flatten_cnames = True
@@ -223,7 +223,7 @@ class TestCnameFlattening:
         assert reply.header.rcode == RCODE.NXDOMAIN
 
     async def test_flatten_cname_upstream_returns_multiple_a(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """Multiple upstream A records should all get flattened with original domain."""
         plugin._flatten_cnames = True
@@ -252,11 +252,11 @@ class TestCnameFlattening:
 class TestUpstreamForwarding:
     @pytest.fixture
     def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
-        transport = AsyncMock()
+        transport = MagicMock()
         plugin._transport = transport
         return transport
 
-    async def test_forward_unmatched_true(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_forward_unmatched_true(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         """Unmatched domain with forward_unmatched=True should forward upstream."""
         plugin._forward_unmatched = True
 
@@ -273,7 +273,7 @@ class TestUpstreamForwarding:
         assert len(reply.rr) == 1
         assert str(reply.rr[0].rdata) == "93.184.216.34"
 
-    async def test_forward_unmatched_false(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_forward_unmatched_false(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         """Unmatched domain with forward_unmatched=False should return NXDOMAIN, no upstream call."""
         plugin._forward_unmatched = False
 
@@ -306,11 +306,11 @@ class TestUpstreamForwarding:
 class TestDomainRewriting:
     @pytest.fixture
     def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
-        transport = AsyncMock()
+        transport = MagicMock()
         plugin._transport = transport
         return transport
 
-    async def test_exact_domain_rewrite(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_exact_domain_rewrite(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         """Exact match rewrite: corp.example → lan.example."""
         plugin._rewrite_rules = {"corp.example": "lan.example"}
         plugin._flatten_cnames = True
@@ -332,7 +332,7 @@ class TestDomainRewriting:
         assert str(reply.rr[0].rname) == "corp.example."
         assert str(reply.rr[0].rdata) == "5.5.5.5"
 
-    async def test_subdomain_rewrite(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_subdomain_rewrite(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         """Subdomain rewrite: sub.corp.example → sub.lan.example."""
         plugin._rewrite_rules = {"corp.example": "lan.example"}
         plugin._flatten_cnames = True
@@ -353,7 +353,7 @@ class TestDomainRewriting:
         assert str(reply.rr[0].rname) == "sub.corp.example."
         assert str(reply.rr[0].rdata) == "6.6.6.6"
 
-    async def test_rewrite_no_flatten_includes_cname(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_rewrite_no_flatten_includes_cname(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         """Without flattening, rewrite should include CNAME from original → rewritten."""
         plugin._rewrite_rules = {"corp.example": "lan.example"}
         plugin._flatten_cnames = False
@@ -378,7 +378,7 @@ class TestDomainRewriting:
         assert reply.rr[1].rtype == QTYPE.A
         assert str(reply.rr[1].rdata) == "7.7.7.7"
 
-    async def test_no_rewrite_when_no_match(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_no_rewrite_when_no_match(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         """Domain not matching any rewrite rule should go through normal forwarding."""
         plugin._rewrite_rules = {"corp.example": "lan.example"}
 
@@ -402,12 +402,12 @@ class TestFlatteningAndRewritingInteraction:
 
     @pytest.fixture
     def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
-        transport = AsyncMock()
+        transport = MagicMock()
         plugin._transport = transport
         return transport
 
     async def test_local_cname_to_rewritten_domain(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """Local CNAME record pointing to a domain that matches a rewrite rule.
 
@@ -441,7 +441,7 @@ class TestFlatteningAndRewritingInteraction:
         assert str(reply.rr[0].rdata) == "10.10.10.10"
 
     async def test_unmatched_domain_hits_rewrite_during_forward(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """An unmatched domain that matches a rewrite rule should be rewritten when forwarded.
 
@@ -468,7 +468,7 @@ class TestFlatteningAndRewritingInteraction:
         assert str(reply.rr[0].rdata) == "9.9.9.9"
 
     async def test_rewrite_no_flatten_combined(
-        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
     ) -> None:
         """Rewrite + no flatten: should produce CNAME original→rewritten + upstream A records."""
         plugin._flatten_cnames = False
@@ -495,11 +495,11 @@ class TestFlatteningAndRewritingInteraction:
 class TestEdgeCases:
     @pytest.fixture
     def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
-        transport = AsyncMock()
+        transport = MagicMock()
         plugin._transport = transport
         return transport
 
-    async def test_malformed_packet_ignored(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+    async def test_malformed_packet_ignored(self, plugin: DnsServerPlugin, mock_transport: MagicMock) -> None:
         await plugin._handle_query(b"garbage", ("127.0.0.1", 12345))
         mock_transport.sendto.assert_not_called()
 
