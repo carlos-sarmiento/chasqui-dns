@@ -8,11 +8,11 @@ from typing import Any
 
 import docker
 import docker.errors
-import structlog
 
+from ..log import get_logger
 from ..models import DnsRecord, RecordSource, RecordType
 
-log = structlog.get_logger(component="docker_watcher")
+log = get_logger("docker_watcher")
 
 _POLL_INTERVAL = 1
 

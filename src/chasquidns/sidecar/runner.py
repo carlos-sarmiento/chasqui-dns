@@ -101,6 +101,15 @@ class SidecarRunner:
         all_tasks = tasks + [stop_task]
         done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
 
+        for t in done:
+            if t is not stop_task and t.exception() is not None:
+                log.error(
+                    "task failed, triggering shutdown",
+                    task=t.get_name(),
+                    error=str(t.exception()),
+                    exc_info=t.exception(),
+                )
+
         log.info("sidecar shutting down")
         self._docker_watcher.close()
         for t in tasks:
