@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
-import struct
+import time
 import uuid
 from typing import Any
 
@@ -28,6 +28,9 @@ log = get_logger("plugins.dnsserver")
 
 # QTYPE constants not always in dnslib
 QTYPE_HTTPS = 65
+
+# Rate-limit interval for info-level query logs (seconds)
+_QUERY_LOG_INTERVAL = 60
 
 
 class DnsServerPlugin(ChasquiPlugin):
@@ -49,6 +52,8 @@ class DnsServerPlugin(ChasquiPlugin):
         self._records: dict[str, list[tuple[RecordType, str, str]]] = {}
         self._server_task: asyncio.Task[None] | None = None
         self._transport: asyncio.DatagramTransport | None = None
+        # (domain, qtype) → (rcode_name, last_info_log_time)
+        self._query_log_state: dict[tuple[str, int], tuple[str, float]] = {}
 
     async def configure(self, config: dict) -> None:
         self._port = config.get("port", 5053)
@@ -105,37 +110,42 @@ class DnsServerPlugin(ChasquiPlugin):
         qtype_name = QTYPE.get(qtype, str(qtype))
 
         if self._log_queries:
-            log.info("dns.query", request_id=request_id, domain=qname, type=qtype_name, client=addr[0])
+            log.debug("dns.query", request_id=request_id, domain=qname, type=qtype_name, client=addr[0])
 
         reply = request.reply()
 
         # AAAA → empty NOERROR
         if qtype == QTYPE.AAAA:
             if self._log_queries:
-                log.info("dns.aaaa_empty", request_id=request_id, domain=qname)
+                log.debug("dns.aaaa_empty", request_id=request_id, domain=qname)
             reply.header.rcode = RCODE.NOERROR
             self._send_reply(reply, addr)
+            self._log_query_info(qname, qtype, "NOERROR")
             return
 
         # HTTPS (type 65) → empty NOERROR
         if qtype == QTYPE_HTTPS:
             if self._log_queries:
-                log.info("dns.https_empty", request_id=request_id, domain=qname)
+                log.debug("dns.https_empty", request_id=request_id, domain=qname)
             reply.header.rcode = RCODE.NOERROR
             self._send_reply(reply, addr)
+            self._log_query_info(qname, qtype, "NOERROR")
             return
 
         # Only handle A and CNAME from our store; forward everything else
         if qtype not in (QTYPE.A, QTYPE.CNAME):
             if self._log_queries:
-                log.info("dns.forward_other_type", request_id=request_id, domain=qname, type=qtype_name)
+                log.debug("dns.forward_other_type", request_id=request_id, domain=qname, type=qtype_name)
             answers = await self._forward_query(qname, qtype, request_id)
             if answers:
                 for rr in answers:
                     reply.add_answer(rr)
+                rcode = "NOERROR"
             else:
                 reply.header.rcode = RCODE.NXDOMAIN
+                rcode = "NXDOMAIN"
             self._send_reply(reply, addr)
+            self._log_query_info(qname, qtype, rcode)
             return
 
         # Check our records
@@ -143,7 +153,7 @@ class DnsServerPlugin(ChasquiPlugin):
         if records:
             for rec_type, target, container_info in records:
                 if self._log_queries:
-                    log.info("dns.match", request_id=request_id, domain=qname, target=target, container=container_info)
+                    log.debug("dns.match", request_id=request_id, domain=qname, target=target, container=container_info)
 
                 if rec_type == RecordType.CNAME:
                     rrs = await self._resolve_cname(qname, target, request_id)
@@ -153,7 +163,7 @@ class DnsServerPlugin(ChasquiPlugin):
                     reply.add_answer(RR(qname, QTYPE.A, rdata=A(target), ttl=60))
         elif self._forward_unmatched:
             if self._log_queries:
-                log.info("dns.forward_unmatched", request_id=request_id, domain=qname)
+                log.debug("dns.forward_unmatched", request_id=request_id, domain=qname)
             answers = await self._forward_query(qname, qtype, request_id)
             if answers:
                 for rr in answers:
@@ -161,12 +171,32 @@ class DnsServerPlugin(ChasquiPlugin):
 
         if not reply.rr:
             if self._log_queries:
-                log.warning("dns.nxdomain", request_id=request_id, domain=qname)
+                log.debug("dns.nxdomain", request_id=request_id, domain=qname)
             reply.header.rcode = RCODE.NXDOMAIN
+            rcode = "NXDOMAIN"
         else:
             reply.header.rcode = RCODE.NOERROR
+            rcode = "NOERROR"
 
         self._send_reply(reply, addr)
+        self._log_query_info(qname, qtype, rcode)
+
+    def _log_query_info(self, domain: str, qtype: int, rcode: str) -> None:
+        """Log query at info level on status change or once per minute."""
+        if not self._log_queries:
+            return
+        now = time.monotonic()
+        key = (domain, qtype)
+        prev = self._query_log_state.get(key)
+        status_changed = prev is None or prev[0] != rcode
+        interval_elapsed = prev is None or (now - prev[1]) >= _QUERY_LOG_INTERVAL
+        if status_changed or interval_elapsed:
+            qtype_name = QTYPE.get(qtype, str(qtype))
+            extra = {}
+            if prev is not None and status_changed:
+                extra["previous_status"] = prev[0]
+            log.info("dns.query", domain=domain, type=qtype_name, status=rcode, **extra)
+            self._query_log_state[key] = (rcode, now)
 
     def _send_reply(self, reply: DnsLibRecord, addr: tuple[str, int]) -> None:
         if self._transport:
@@ -183,7 +213,7 @@ class DnsServerPlugin(ChasquiPlugin):
             if domain == source_domain or domain.endswith("." + source_domain):
                 rewritten_domain = domain.replace(source_domain, target_domain)
                 if self._log_queries:
-                    log.info("dns.rewrite", request_id=request_id, original=domain, rewritten=rewritten_domain)
+                    log.debug("dns.rewrite", request_id=request_id, original=domain, rewritten=rewritten_domain)
                 break
 
         if rewritten_domain:
@@ -224,7 +254,7 @@ class DnsServerPlugin(ChasquiPlugin):
         if self._upstream_ip:
             upstream = await self._upstream_resolve(target, QTYPE.A, request_id)
             if self._log_queries:
-                log.info("dns.cname_resolve", request_id=request_id, original=original, target=target, answers=len(upstream))
+                log.debug("dns.cname_resolve", request_id=request_id, original=original, target=target, answers=len(upstream))
 
             for rr in upstream:
                 if self._flatten_cnames:
@@ -261,8 +291,7 @@ class DnsServerPlugin(ChasquiPlugin):
                 log.warning("dns.upstream_timeout", request_id=request_id, domain=domain)
             return []
         except Exception as e:
-            if self._log_queries:
-                log.error("dns.upstream_error", request_id=request_id, domain=domain, error=str(e))
+            log.error("dns.upstream_error", request_id=request_id, domain=domain, error=str(e))
             return []
 
     @staticmethod
