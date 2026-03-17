@@ -2,9 +2,11 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY pyproject.toml .
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+COPY pyproject.toml README.md ./
 COPY src/ src/
 
-RUN pip install --no-cache-dir .
+RUN uv pip install --system --no-cache .
 
 ENTRYPOINT ["python", "-m", "chasquidns"]
