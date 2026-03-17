@@ -64,9 +64,13 @@ def create_app(config: ServerConfig) -> FastAPI:
         await _registry.configure_from_config(_config.plugins)
         asyncio.create_task(_store.start_staleness_checker())
         log.info("server started")
-        yield
-        await _registry.shutdown()
-        log.info("server stopped")
+        try:
+            yield
+        except asyncio.CancelledError:
+            pass
+        finally:
+            await _registry.shutdown()
+            log.info("server stopped")
 
     app = FastAPI(title="ChasquiDNS", lifespan=lifespan)
 

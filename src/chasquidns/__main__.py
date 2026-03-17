@@ -22,21 +22,17 @@ async def run_server(config: ServerConfig) -> None:
 
 
 async def async_main(config: ServerConfig | SidecarConfig) -> None:
-    loop = asyncio.get_running_loop()
-    stop_event = asyncio.Event()
-
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, stop_event.set)
-
     if isinstance(config, ServerConfig):
-        task = asyncio.create_task(run_server(config))
-        await stop_event.wait()
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        # Uvicorn handles its own signal handling — run directly
+        await run_server(config)
     else:
+        # Sidecar needs our own signal handling for graceful shutdown
+        loop = asyncio.get_running_loop()
+        stop_event = asyncio.Event()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop_event.set)
+
         from .sidecar.runner import SidecarRunner
 
         log = get_logger("sidecar")
