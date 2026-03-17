@@ -1,0 +1,34 @@
+mode: sidecar
+
+log_level: debug
+
+host_id: "docker1.hosts.lan.example"
+
+docker:
+  socket: unix:///var/run/docker.sock
+  label_prefix: "dns-sync."
+
+servers:
+  - url: https://dns-server-1.hosts.lan.example:8080
+    api_key: "your-shared-secret-here"
+  - url: https://dns-server-2.hosts.lan.example:8080
+    api_key: "your-shared-secret-here"
+
+heartbeat_interval: 30
+
+static_records:
+  - domain: nas.corp.example
+    record_type: A
+    target: 10.0.50.2
+    description: "NAS static record"
+  - domain: printer.corp.example
+    record_type: A
+    target: 10.0.50.50
+    description: "Network printer"
+
+open_observe:
+  instance_host: "sidecar-1"
+  url: "https://central-logs.example.com/"
+  stream: "chasqui_dns"
+  username: "user@example.com"
+  password: "secret"

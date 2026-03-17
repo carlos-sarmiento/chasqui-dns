@@ -1,0 +1,38 @@
+mode: server
+
+log_level: debug
+
+listen:
+  api_port: 8080
+  api_bind: 0.0.0.0
+
+auth:
+  api_key: "your-shared-secret-here"
+
+staleness:
+  stale_after: 90
+  remove_after: 300
+
+plugins:
+  dnsserver:
+    port: 5053
+    upstream_server_ip: 10.0.50.1
+    upstream_server_port: 53
+    forward_unmatched: true
+    rewritten_domains:
+      corp.example: lan.example
+    flatten_cnames: true
+    log_queries: true
+  dns_zone_file:
+    target_file: /config/zones.txt
+    allow_duplicates: true
+  # print_all_labels:
+  #   target_file: /config/labels.txt
+  #   run_once: true
+
+open_observe:
+  instance_host: "dns-server-1"
+  url: "https://central-logs.example.com/"
+  stream: "chasqui_dns"
+  username: "user@example.com"
+  password: "secret"

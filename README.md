@@ -1,0 +1,166 @@
+# ChasquiDNS
+
+> DNS record synchronization for Docker infrastructure.
+> Named after the Inca relay-runners who carried messages across the empire.
+
+## Architecture
+
+```
+┌─────────────┐  ┌─────────────┐  ┌─────────────┐
+│  Host A      │  │  Host B      │  │  Host C      │
+│  (sidecar)   │  │  (sidecar)   │  │  (sidecar)   │
+│              │  │              │  │              │
+│ Docker sock  │  │ Docker sock  │  │ Docker sock  │
+└──────┬───────┘  └──────┬───────┘  └──────┬───────┘
+       │                 │                 │
+       └────────── HTTP/REST ──────────────┘
+                    │
+          ┌─────────▼──────────┐
+          │  ChasquiDNS Server │
+          │                    │
+          │  Record Store      │
+          │  Plugin System     │
+          │  ├─ DNS Server     │
+          │  ├─ Zone File      │
+          │  └─ Print Labels   │
+          │  Web UI            │
+          └────────────────────┘
+```
+
+## How It Works
+
+**Sidecar** runs on each Docker host:
+- Watches the Docker socket for containers with `dns-sync.*` labels
+- Monitors config file for static DNS records
+- Reports full record set to server(s) via HTTP on every change + periodic heartbeat
+
+**Server** aggregates and serves:
+- Receives reports from sidecars
+- Runs plugins (DNS server, zone file writer, label dumper)
+- Serves a web dashboard showing all records and sidecar health
+- Tracks sidecar staleness (stale after 90s, removed after 300s)
+
+## Docker Labels
+
+Add these labels to your containers:
+
+```yaml
+labels:
+  dns-sync.enable: "true"
+  dns-sync.domains: "myapp.example.com,api.example.com"
+  dns-sync.description: "My Application"
+  dns-sync.service_name: "myapp"        # optional
+  dns-sync.dnsserver.domains: "..."     # plugin-specific override
+  dns-sync.dnsserver.register: "false"  # opt out of DNS server
+```
+
+Only **running** containers with `dns-sync.enable=true` are registered.
+
+## Configuration
+
+### Server (`config.yml`)
+
+```yaml
+mode: server
+log_level: debug
+
+listen:
+  api_port: 8080
+  api_bind: 0.0.0.0
+
+auth:
+  api_key: "shared-secret"
+
+staleness:
+  stale_after: 90
+  remove_after: 300
+
+plugins:
+  dnsserver:
+    port: 5053
+    upstream_server_ip: 10.0.50.1
+    upstream_server_port: 53
+    forward_unmatched: true
+    rewritten_domains:
+      corp.example: lan.example
+    flatten_cnames: true
+    log_queries: true
+  dns_zone_file:
+    target_file: /config/zones.txt
+```
+
+### Sidecar (`config.yml`)
+
+```yaml
+mode: sidecar
+host_id: "docker1.hosts.lan.example"
+
+docker:
+  socket: unix:///var/run/docker.sock
+  label_prefix: "dns-sync."
+
+servers:
+  - url: https://dns-server.example.com:8080
+    api_key: "shared-secret"
+
+heartbeat_interval: 30
+
+static_records:
+  - domain: nas.example.com
+    record_type: A
+    target: 10.0.50.2
+    description: "NAS"
+```
+
+## Deployment
+
+### Docker
+
+```bash
+# Server
+docker run -d \
+  -p 8080:8080 -p 5053:5053/udp \
+  -v ./config-server.yml:/app/config.yml \
+  chasqui-dns
+
+# Sidecar
+docker run -d \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v ./config-sidecar.yml:/app/config.yml \
+  chasqui-dns
+```
+
+### Environment Variables
+
+- `CHASQUI_CONFIG` — path to config file (default: `config.yml`)
+- `CHASQUI_MODE` — override mode from config (`server` or `sidecar`)
+
+## DNS Server Plugin
+
+The DNS server handles:
+- **A records** and **CNAME records** from the record store
+- **Upstream forwarding** for unmatched queries
+- **Domain rewriting** (e.g., `corp.example` → `lan.example`)
+- **CNAME flattening** — resolves CNAMEs to A records via upstream
+- **AAAA queries** → empty NOERROR (no IPv6)
+- **HTTPS queries** → empty NOERROR
+
+## Migration from dns-sync V1
+
+No container label changes required — `dns-sync.*` labels work as-is.
+
+1. Deploy ChasquiDNS servers alongside existing dns-sync
+2. Deploy sidecars on all Docker hosts
+3. Cut DNS resolution to ChasquiDNS
+4. Decommission old dns-sync
+
+## Development
+
+```bash
+pip install -e .
+chasquidns -c example-config-server.yml
+```
+
+## License
+
+MIT

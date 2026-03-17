@@ -1,0 +1,513 @@
+"""Tests for the DNS server plugin — record resolution, forwarding, rewriting, flattening."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from dnslib import QTYPE, RCODE, RR, A, CNAME, DNSHeader, DNSQuestion, DNSRecord as DnsLibRecord
+
+from chasquidns.models import DnsRecord, RecordType
+from chasquidns.plugins.dnsserver import DnsServerPlugin, QTYPE_HTTPS
+
+
+@pytest.fixture
+def plugin() -> DnsServerPlugin:
+    p = DnsServerPlugin()
+    # Configure without starting the UDP server
+    p._port = 15353
+    p._upstream_ip = "8.8.8.8"
+    p._upstream_port = 53
+    p._forward_unmatched = True
+    p._flatten_cnames = True
+    p._log_queries = False
+    p._rewrite_rules = {}
+    return p
+
+
+def _build_query(domain: str, qtype: int = QTYPE.A) -> bytes:
+    """Build a raw DNS query packet."""
+    q = DnsLibRecord(
+        DNSHeader(id=1234, qr=0, rd=1),
+        q=DNSQuestion(domain, qtype),
+    )
+    return q.pack()
+
+
+def _parse_reply(data: bytes) -> DnsLibRecord:
+    return DnsLibRecord.parse(data)
+
+
+def _make_rr_a(domain: str, ip: str, ttl: int = 60) -> RR:
+    return RR(domain, QTYPE.A, rdata=A(ip), ttl=ttl)
+
+
+def _make_rr_cname(domain: str, target: str, ttl: int = 0) -> RR:
+    return RR(domain, QTYPE.CNAME, rdata=CNAME(target), ttl=ttl)
+
+
+class TestProcessRecords:
+    async def test_updates_internal_map(self, plugin: DnsServerPlugin) -> None:
+        records = [
+            DnsRecord(domain="app.example.com", record_type=RecordType.A, target="1.2.3.4", container_name="h/c"),
+            DnsRecord(domain="web.example.com", record_type=RecordType.CNAME, target="host1", container_name="h/w"),
+        ]
+        await plugin.process_records(records)
+        assert "app.example.com" in plugin._records
+        assert "web.example.com" in plugin._records
+        assert plugin._records["app.example.com"][0] == (RecordType.A, "1.2.3.4", "h/c")
+
+    async def test_strips_trailing_dot(self, plugin: DnsServerPlugin) -> None:
+        records = [DnsRecord(domain="app.example.com.", record_type=RecordType.A, target="1.2.3.4", container_name="h/c")]
+        await plugin.process_records(records)
+        assert "app.example.com" in plugin._records
+
+    async def test_multiple_records_same_domain(self, plugin: DnsServerPlugin) -> None:
+        records = [
+            DnsRecord(domain="app.example.com", record_type=RecordType.A, target="1.1.1.1", container_name="h1/c"),
+            DnsRecord(domain="app.example.com", record_type=RecordType.A, target="2.2.2.2", container_name="h2/c"),
+        ]
+        await plugin.process_records(records)
+        assert len(plugin._records["app.example.com"]) == 2
+
+
+class TestQueryHandling:
+    """Tests that exercise _handle_query by capturing transport.sendto calls."""
+
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
+        transport = AsyncMock()
+        plugin._transport = transport
+        return transport
+
+    async def test_a_record_query(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.A, target="10.0.0.1", container_name="h/c"),
+        ])
+        query = _build_query("app.example.com", QTYPE.A)
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        mock_transport.sendto.assert_called_once()
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rdata) == "10.0.0.1"
+
+    async def test_aaaa_returns_empty_noerror(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        query = _build_query("anything.example.com", QTYPE.AAAA)
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 0
+
+    async def test_https_returns_empty_noerror(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        query = _build_query("anything.example.com", QTYPE_HTTPS)
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 0
+
+    async def test_nxdomain_when_no_match_and_no_forward(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        plugin._forward_unmatched = False
+        query = _build_query("unknown.example.com", QTYPE.A)
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NXDOMAIN
+
+    async def test_multiple_a_records_returned(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.A, target="10.0.0.1", container_name="h1/c"),
+            DnsRecord(domain="app.example.com", record_type=RecordType.A, target="10.0.0.2", container_name="h2/c"),
+        ])
+        query = _build_query("app.example.com", QTYPE.A)
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 2
+        ips = {str(rr.rdata) for rr in reply.rr}
+        assert ips == {"10.0.0.1", "10.0.0.2"}
+
+
+class TestCnameFlattening:
+    """CNAME resolution with and without flattening."""
+
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
+        transport = AsyncMock()
+        plugin._transport = transport
+        return transport
+
+    async def test_flatten_cname_returns_a_with_original_domain(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """With flatten_cnames=True, CNAME should resolve to A records using the original query domain."""
+        plugin._flatten_cnames = True
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.internal", container_name="h/c"),
+        ])
+
+        # Mock upstream to return A record for host1.internal
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "host1.internal":
+                return [_make_rr_a("host1.internal", "192.168.1.10")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        # Key: the A record domain should be the ORIGINAL (app.example.com), not host1.internal
+        assert str(reply.rr[0].rname) == "app.example.com."
+        assert reply.rr[0].rtype == QTYPE.A
+        assert str(reply.rr[0].rdata) == "192.168.1.10"
+
+    async def test_no_flatten_returns_cname_plus_upstream(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """With flatten_cnames=False, response should include CNAME record + upstream A records."""
+        plugin._flatten_cnames = False
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.internal", container_name="h/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "host1.internal":
+                return [_make_rr_a("host1.internal", "192.168.1.10")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 2
+        # First: CNAME from original → target
+        assert reply.rr[0].rtype == QTYPE.CNAME
+        assert str(reply.rr[0].rname) == "app.example.com."
+        assert str(reply.rr[0].rdata) == "host1.internal."
+        # Second: A record (with target's domain, since not flattened)
+        assert reply.rr[1].rtype == QTYPE.A
+        assert str(reply.rr[1].rdata) == "192.168.1.10"
+
+    async def test_flatten_cname_no_upstream_ip(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """With no upstream configured, CNAME can't be resolved — should return NXDOMAIN."""
+        plugin._flatten_cnames = True
+        plugin._upstream_ip = ""
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.internal", container_name="h/c"),
+        ])
+
+        query = _build_query("app.example.com", QTYPE.A)
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        # No upstream → no A records → NXDOMAIN
+        assert reply.header.rcode == RCODE.NXDOMAIN
+
+    async def test_flatten_cname_upstream_returns_multiple_a(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """Multiple upstream A records should all get flattened with original domain."""
+        plugin._flatten_cnames = True
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.internal", container_name="h/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [
+                _make_rr_a("host1.internal", "192.168.1.10"),
+                _make_rr_a("host1.internal", "192.168.1.11"),
+            ]
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert len(reply.rr) == 2
+        for rr in reply.rr:
+            assert str(rr.rname) == "app.example.com."
+            assert rr.rtype == QTYPE.A
+
+
+class TestUpstreamForwarding:
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
+        transport = AsyncMock()
+        plugin._transport = transport
+        return transport
+
+    async def test_forward_unmatched_true(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        """Unmatched domain with forward_unmatched=True should forward upstream."""
+        plugin._forward_unmatched = True
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [_make_rr_a(domain, "93.184.216.34")]
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("external.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rdata) == "93.184.216.34"
+
+    async def test_forward_unmatched_false(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        """Unmatched domain with forward_unmatched=False should return NXDOMAIN, no upstream call."""
+        plugin._forward_unmatched = False
+
+        with patch.object(plugin, "_upstream_resolve", new_callable=AsyncMock) as mock_resolve:
+            query = _build_query("external.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+            mock_resolve.assert_not_called()
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NXDOMAIN
+
+    async def test_forward_uses_configured_upstream(self, plugin: DnsServerPlugin) -> None:
+        """_upstream_resolve should use the configured IP and port."""
+        plugin._upstream_ip = "1.1.1.1"
+        plugin._upstream_port = 5353
+
+        with patch.object(plugin, "_udp_query", new_callable=AsyncMock) as mock_udp:
+            # Return a minimal DNS response
+            resp = DnsLibRecord(DNSHeader(id=0, qr=1), q=DNSQuestion("test.com"))
+            mock_udp.return_value = resp.pack()
+
+            await plugin._upstream_resolve("test.com", QTYPE.A, "req1")
+            mock_udp.assert_awaited_once()
+            _, ip, port = mock_udp.call_args[0]
+            assert ip == "1.1.1.1"
+            assert port == 5353
+
+
+class TestDomainRewriting:
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
+        transport = AsyncMock()
+        plugin._transport = transport
+        return transport
+
+    async def test_exact_domain_rewrite(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        """Exact match rewrite: corp.example → lan.example."""
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+        plugin._flatten_cnames = True
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "lan.example":
+                return [_make_rr_a("lan.example", "5.5.5.5")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("corp.example", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        # Flattened: A record should use original domain
+        assert str(reply.rr[0].rname) == "corp.example."
+        assert str(reply.rr[0].rdata) == "5.5.5.5"
+
+    async def test_subdomain_rewrite(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        """Subdomain rewrite: sub.corp.example → sub.lan.example."""
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+        plugin._flatten_cnames = True
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "sub.lan.example":
+                return [_make_rr_a("sub.lan.example", "6.6.6.6")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("sub.corp.example", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rname) == "sub.corp.example."
+        assert str(reply.rr[0].rdata) == "6.6.6.6"
+
+    async def test_rewrite_no_flatten_includes_cname(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        """Without flattening, rewrite should include CNAME from original → rewritten."""
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+        plugin._flatten_cnames = False
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "app.lan.example":
+                return [_make_rr_a("app.lan.example", "7.7.7.7")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.corp.example", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        # Should have CNAME + A record
+        assert len(reply.rr) == 2
+        assert reply.rr[0].rtype == QTYPE.CNAME
+        assert str(reply.rr[0].rname) == "app.corp.example."
+        assert str(reply.rr[0].rdata) == "app.lan.example."
+        assert reply.rr[1].rtype == QTYPE.A
+        assert str(reply.rr[1].rdata) == "7.7.7.7"
+
+    async def test_no_rewrite_when_no_match(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        """Domain not matching any rewrite rule should go through normal forwarding."""
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "other.com":
+                return [_make_rr_a("other.com", "8.8.8.8")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("other.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rname) == "other.com."
+
+
+class TestFlatteningAndRewritingInteraction:
+    """Test combined CNAME flattening + domain rewriting."""
+
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
+        transport = AsyncMock()
+        plugin._transport = transport
+        return transport
+
+    async def test_local_cname_to_rewritten_domain(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """Local CNAME record pointing to a domain that matches a rewrite rule.
+
+        Scenario: app.example.com CNAME → host1.corp.example, with rule corp.example → lan.example.
+        The CNAME resolution calls _resolve_cname which calls _upstream_resolve(host1.corp.example).
+        _upstream_resolve doesn't go through _forward_query, so rewrite rules don't apply to CNAME targets directly.
+        This tests the actual behavior: upstream is queried for the CNAME target as-is.
+        """
+        plugin._flatten_cnames = True
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.corp.example", container_name="h/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            # _resolve_cname calls _upstream_resolve directly with the CNAME target
+            if domain == "host1.corp.example":
+                return [_make_rr_a("host1.corp.example", "10.10.10.10")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        # Flattened: A record with original domain
+        assert str(reply.rr[0].rname) == "app.example.com."
+        assert str(reply.rr[0].rdata) == "10.10.10.10"
+
+    async def test_unmatched_domain_hits_rewrite_during_forward(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """An unmatched domain that matches a rewrite rule should be rewritten when forwarded.
+
+        Scenario: query for blog.corp.example (no local record), rule corp.example → lan.example.
+        _handle_query → no local match → _forward_query → detects rewrite → queries blog.lan.example upstream.
+        """
+        plugin._flatten_cnames = True
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "blog.lan.example":
+                return [_make_rr_a("blog.lan.example", "9.9.9.9")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("blog.corp.example", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rname) == "blog.corp.example."
+        assert str(reply.rr[0].rdata) == "9.9.9.9"
+
+    async def test_rewrite_no_flatten_combined(
+        self, plugin: DnsServerPlugin, mock_transport: AsyncMock
+    ) -> None:
+        """Rewrite + no flatten: should produce CNAME original→rewritten + upstream A records."""
+        plugin._flatten_cnames = False
+        plugin._rewrite_rules = {"corp.example": "lan.example"}
+
+        async def mock_upstream(domain, qtype, req_id):
+            if domain == "app.lan.example":
+                return [_make_rr_a("app.lan.example", "3.3.3.3")]
+            return []
+
+        with patch.object(plugin, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.corp.example", QTYPE.A)
+            await plugin._handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        # CNAME + A
+        assert len(reply.rr) == 2
+        assert reply.rr[0].rtype == QTYPE.CNAME
+        assert str(reply.rr[0].rdata) == "app.lan.example."
+        assert reply.rr[1].rtype == QTYPE.A
+
+
+class TestEdgeCases:
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> AsyncMock:
+        transport = AsyncMock()
+        plugin._transport = transport
+        return transport
+
+    async def test_malformed_packet_ignored(self, plugin: DnsServerPlugin, mock_transport: AsyncMock) -> None:
+        await plugin._handle_query(b"garbage", ("127.0.0.1", 12345))
+        mock_transport.sendto.assert_not_called()
+
+    async def test_no_transport_no_crash(self, plugin: DnsServerPlugin) -> None:
+        plugin._transport = None
+        await plugin.process_records([
+            DnsRecord(domain="a.com", record_type=RecordType.A, target="1.1.1.1", container_name="h/c"),
+        ])
+        query = _build_query("a.com", QTYPE.A)
+        # Should not raise even with no transport
+        await plugin._handle_query(query, ("127.0.0.1", 12345))
