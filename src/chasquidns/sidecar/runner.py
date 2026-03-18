@@ -36,16 +36,58 @@ class SidecarRunner:
     def _load_static_records(self) -> list[DnsRecord]:
         if not self._config.static_records:
             return []
-        return [
-            DnsRecord(
-                domain=sr.domain,
-                record_type=RecordType(sr.record_type),
-                target=sr.target,
-                source=RecordSource.CONFIG,
-                description=sr.description,
+        records: list[DnsRecord] = []
+        for sr in self._config.static_records:
+            target = self._resolve_static_target(sr)
+            if target is None:
+                continue
+            records.append(
+                DnsRecord(
+                    domain=sr.domain,
+                    record_type=RecordType(sr.record_type),
+                    target=target,
+                    source=RecordSource.CONFIG,
+                    description=sr.description,
+                )
             )
-            for sr in self._config.static_records
-        ]
+        return records
+
+    def _resolve_static_target(self, sr: "StaticRecord") -> str | None:
+        """Resolve target for a static record — defaults to host_id for CNAME, host IP for A."""
+        if sr.target:
+            return sr.target
+        rt = RecordType(sr.record_type)
+        if rt == RecordType.A:
+            return self._get_host_ip()
+        return self._config.host_id
+
+    def _get_host_ip(self) -> str | None:
+        """Get this host's IP address using the first configured server as probe target."""
+        import socket
+        from urllib.parse import urlparse
+
+        if not self._config.servers:
+            log.error("no servers configured — cannot detect host IP for static A record")
+            return None
+
+        parsed = urlparse(self._config.servers[0].url)
+        if not parsed.hostname:
+            log.error("cannot parse hostname from server URL", url=self._config.servers[0].url)
+            return None
+
+        try:
+            probe_host = socket.gethostbyname(parsed.hostname)
+        except OSError as e:
+            log.error("failed to resolve server hostname — skipping static A record", hostname=parsed.hostname, error=str(e))
+            return None
+
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((probe_host, 53))
+                return s.getsockname()[0]
+        except OSError as e:
+            log.error("failed to detect host IP — skipping static A record", probe=probe_host, error=str(e))
+            return None
 
     async def _on_docker_change(self, records: list[DnsRecord]) -> None:
         self._docker_records = records

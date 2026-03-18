@@ -89,7 +89,7 @@ class ServerTarget(BaseModel):
 class StaticRecord(BaseModel):
     domain: str
     record_type: str
-    target: str
+    target: str | None = None
     description: str
 
 
