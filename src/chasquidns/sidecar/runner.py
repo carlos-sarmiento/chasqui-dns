@@ -100,7 +100,19 @@ class SidecarRunner:
         self._change_event.set()
 
     def _all_records(self) -> list[DnsRecord]:
-        return self._docker_records + self._static_records
+        records = self._docker_records + self._static_records
+        valid = []
+        for r in records:
+            if r.has_bare_hostname_target():
+                log.warning(
+                    "misconfiguration: CNAME target is a bare hostname, skipping",
+                    domain=r.domain,
+                    target=r.target,
+                    source=r.source.value,
+                )
+            else:
+                valid.append(r)
+        return valid
 
     async def _report_loop(self) -> None:
         """Send reports on change or periodic heartbeat."""

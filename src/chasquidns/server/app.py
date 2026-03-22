@@ -78,6 +78,13 @@ def create_app(config: ServerConfig) -> FastAPI:
 
     @app.post("/api/v1/report")
     async def report(body: HostReport, _: None = Depends(_check_auth)) -> dict[str, str]:
+        bad = [r for r in body.records if r.has_bare_hostname_target()]
+        if bad:
+            domains = ", ".join(f"{r.domain} -> {r.target}" for r in bad)
+            raise HTTPException(
+                status_code=422,
+                detail=f"CNAME target must be a fully qualified domain name: {domains}",
+            )
         store = _get_store()
         await store.update(body)
         log.info("report received", host_id=body.host_id, records=len(body.records))

@@ -30,6 +30,13 @@ class DnsRecord(BaseModel):
     description: str = ""
     labels: dict[str, str] = Field(default_factory=dict)
 
+    def has_bare_hostname_target(self) -> bool:
+        """Return True if this is a CNAME with a single-label target (e.g. 'core.' or 'home')."""
+        if self.record_type != RecordType.CNAME:
+            return False
+        target = self.target.rstrip(".")
+        return "." not in target
+
 
 class HostReport(BaseModel):
     """Payload sent by a sidecar to the server."""
