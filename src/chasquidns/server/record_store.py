@@ -40,12 +40,16 @@ class RecordStore:
             await self._on_change()
 
     async def get_all_records(self) -> list[DnsRecord]:
-        """Return all records from non-removed hosts."""
+        """Return all records from non-removed hosts, tagged with host_id."""
         await self._prune()
         async with self._lock:
             records: list[DnsRecord] = []
-            for _, (_, _, _, host_records) in self._hosts.items():
-                records.extend(host_records)
+            for host_id, (_, _, _, host_records) in self._hosts.items():
+                for r in host_records:
+                    # Tag record with host_id so plugins can group by host
+                    if not r.host_id:
+                        r = r.model_copy(update={"host_id": host_id})
+                    records.append(r)
             return records
 
     async def get_hosts(self) -> list[HostStatus]:

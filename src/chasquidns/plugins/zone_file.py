@@ -44,10 +44,15 @@ class ZoneFilePlugin(ChasquiPlugin):
         if not records:
             return "; ChasquiDNS zone file — no records\n"
 
-        # Group by container host prefix
+        # Group by host_id (falls back to container prefix or source)
         groups: dict[str, list[DnsRecord]] = {}
         for r in records:
-            host = r.container_name.split("/")[0] if "/" in r.container_name else (r.source or "static")
+            if r.host_id:
+                host = r.host_id
+            elif "/" in r.container_name:
+                host = r.container_name.split("/")[0]
+            else:
+                host = r.source.value if r.source else "unknown"
             groups.setdefault(host, []).append(r)
 
         # Find column widths for padding

@@ -25,6 +25,7 @@ class DnsRecord(BaseModel):
     record_type: RecordType
     target: str
     source: RecordSource = RecordSource.DOCKER
+    host_id: str = ""
     container_name: str = ""
     service_name: str = ""
     description: str = ""
