@@ -42,10 +42,17 @@ class SidecarRunner:
                 rec = self._static_record_to_dns(sr)
                 if rec:
                     records.append(rec)
+            log.info("loaded inline static records", count=len(records))
 
         # Load from directory
         if self._config.static_records_dir:
-            records.extend(self._load_static_records_dir())
+            dir_records = self._load_static_records_dir()
+            records.extend(dir_records)
+
+        if records:
+            log.info("total static records loaded", count=len(records), domains=[r.domain for r in records])
+        else:
+            log.debug("no static records configured")
 
         return records
 
@@ -182,6 +189,7 @@ class SidecarRunner:
                 pass  # heartbeat
 
             records = self._all_records()
+            log.debug("sending report", total=len(records), docker=len(self._docker_records), static=len(self._static_records))
             await self._reporter.send_report(records)
 
     def stop(self) -> None:
