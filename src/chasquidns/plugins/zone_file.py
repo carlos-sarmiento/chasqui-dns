@@ -74,9 +74,13 @@ class ZoneFilePlugin(ChasquiPlugin):
                 if not self._allow_duplicates and key in seen:
                     continue
                 seen.add(key)
-                desc = f"  ; {r.description}" if r.description else ""
+                source_tag = r.source.value if r.source else "unknown"
+                comment_parts = [source_tag]
+                if r.description:
+                    comment_parts.append(r.description)
+                comment = "  ; " + " | ".join(comment_parts)
                 lines.append(
-                    f"{r.domain:<{max_domain}}  {r.record_type.value:<{max_type}}  {r.target:<{max_target}}{desc}"
+                    f"{r.domain:<{max_domain}}  {r.record_type.value:<{max_type}}  {r.target:<{max_target}}{comment}"
                 )
             lines.append("")
 
