@@ -101,6 +101,7 @@ class SidecarConfig(BaseModel):
     servers: list[ServerTarget]
     heartbeat_interval: int
     static_records: list[StaticRecord] | None = None
+    static_records_dir: str | None = None
 
     @field_validator("servers")
     @classmethod

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 
-from ..config import SidecarConfig
+from ..config import SidecarConfig, StaticRecord
 from ..log import get_logger
 from ..models import DnsRecord, RecordSource, RecordType
 from .config_watcher import ConfigWatcher
@@ -34,23 +34,78 @@ class SidecarRunner:
         self._stop_event = asyncio.Event()
 
     def _load_static_records(self) -> list[DnsRecord]:
-        if not self._config.static_records:
-            return []
         records: list[DnsRecord] = []
-        for sr in self._config.static_records:
-            target = self._resolve_static_target(sr)
-            if target is None:
-                continue
-            records.append(
-                DnsRecord(
-                    domain=sr.domain,
-                    record_type=RecordType(sr.record_type),
-                    target=target,
-                    source=RecordSource.CONFIG,
-                    description=sr.description,
-                )
-            )
+
+        # Load from inline config
+        if self._config.static_records:
+            for sr in self._config.static_records:
+                rec = self._static_record_to_dns(sr)
+                if rec:
+                    records.append(rec)
+
+        # Load from directory
+        if self._config.static_records_dir:
+            records.extend(self._load_static_records_dir())
+
         return records
+
+    def _load_static_records_dir(self) -> list[DnsRecord]:
+        """Load static records from all YAML files in the configured directory."""
+        from pathlib import Path
+        import yaml
+
+        records: list[DnsRecord] = []
+        dir_path = Path(self._config.static_records_dir)
+
+        if not dir_path.is_dir():
+            log.error("static_records_dir does not exist or is not a directory", path=str(dir_path))
+            return records
+
+        for yaml_file in sorted(dir_path.glob("*.yml")) + sorted(dir_path.glob("*.yaml")):
+            try:
+                with open(yaml_file) as f:
+                    data = yaml.safe_load(f)
+            except Exception as e:
+                log.error("failed to parse static records file", file=str(yaml_file), error=str(e))
+                continue
+
+            if data is None:
+                continue
+
+            # Normalize: single object → list
+            if isinstance(data, dict):
+                entries = [data]
+            elif isinstance(data, list):
+                entries = data
+            else:
+                log.error("unexpected format in static records file — expected object or list", file=str(yaml_file))
+                continue
+
+            for entry in entries:
+                try:
+                    sr = StaticRecord(**entry)
+                except Exception as e:
+                    log.error("invalid static record entry", file=str(yaml_file), entry=entry, error=str(e))
+                    continue
+                rec = self._static_record_to_dns(sr)
+                if rec:
+                    records.append(rec)
+
+        log.info("loaded static records from directory", path=str(dir_path), count=len(records))
+        return records
+
+    def _static_record_to_dns(self, sr: "StaticRecord") -> DnsRecord | None:
+        """Convert a StaticRecord config to a DnsRecord, resolving target if needed."""
+        target = self._resolve_static_target(sr)
+        if target is None:
+            return None
+        return DnsRecord(
+            domain=sr.domain,
+            record_type=RecordType(sr.record_type),
+            target=target,
+            source=RecordSource.CONFIG,
+            description=sr.description,
+        )
 
     def _resolve_static_target(self, sr: "StaticRecord") -> str | None:
         """Resolve target for a static record — defaults to host_id for CNAME, host IP for A."""

@@ -8,13 +8,14 @@ import yaml
 from chasquidns.config import (
     AuthConfig,
     DnsServerPluginConfig,
+    DockerConfig,
     ListenConfig,
     PluginsConfig,
     ServerConfig,
     ServerTarget,
     SidecarConfig,
     StalenessConfig,
-    DockerConfig,
+    StaticRecord,
     ZoneFilePluginConfig,
     load_config,
 )
@@ -155,6 +156,35 @@ class TestSidecarConfig:
                 heartbeat_interval=30,
             )  # type: ignore[call-arg]
 
+    def test_static_records_dir_optional(self, sidecar_config: SidecarConfig) -> None:
+        assert sidecar_config.static_records_dir is None
+
+    def test_static_records_dir_accepted(self) -> None:
+        cfg = SidecarConfig(
+            mode="sidecar",
+            log_level="info",
+            host_id="h",
+            docker=DockerConfig(socket="unix:///var/run/docker.sock", label_prefix="dns-sync."),
+            servers=[ServerTarget(url="http://s:8080", api_key="k")],
+            heartbeat_interval=30,
+            static_records_dir="/config/records.d/",
+        )
+        assert cfg.static_records_dir == "/config/records.d/"
+
+    def test_static_records_and_dir_together(self) -> None:
+        cfg = SidecarConfig(
+            mode="sidecar",
+            log_level="info",
+            host_id="h",
+            docker=DockerConfig(socket="unix:///var/run/docker.sock", label_prefix="dns-sync."),
+            servers=[ServerTarget(url="http://s:8080", api_key="k")],
+            heartbeat_interval=30,
+            static_records=[StaticRecord(domain="a.com", record_type="A", target="1.1.1.1", description="test")],
+            static_records_dir="/config/records.d/",
+        )
+        assert len(cfg.static_records) == 1
+        assert cfg.static_records_dir == "/config/records.d/"
+
 
 class TestLoadConfig:
     def test_load_server_config_from_file(self, tmp_path) -> None:
@@ -207,3 +237,39 @@ class TestLoadConfig:
         f.write_text(yaml.dump({"mode": "banana"}))
         with pytest.raises(SystemExit):
             load_config(f)
+
+    def test_load_sidecar_with_static_records_dir(self, tmp_path) -> None:
+        cfg = {
+            "mode": "sidecar",
+            "log_level": "debug",
+            "host_id": "test-host",
+            "docker": {"socket": "unix:///var/run/docker.sock", "label_prefix": "dns-sync."},
+            "servers": [{"url": "http://srv:8080", "api_key": "k"}],
+            "heartbeat_interval": 30,
+            "static_records_dir": "/config/records.d/",
+        }
+        f = tmp_path / "config.yml"
+        f.write_text(yaml.dump(cfg))
+        result = load_config(f)
+        assert isinstance(result, SidecarConfig)
+        assert result.static_records_dir == "/config/records.d/"
+
+    def test_load_sidecar_with_both_static_sources(self, tmp_path) -> None:
+        cfg = {
+            "mode": "sidecar",
+            "log_level": "debug",
+            "host_id": "test-host",
+            "docker": {"socket": "unix:///var/run/docker.sock", "label_prefix": "dns-sync."},
+            "servers": [{"url": "http://srv:8080", "api_key": "k"}],
+            "heartbeat_interval": 30,
+            "static_records": [
+                {"domain": "inline.corp.example", "record_type": "A", "target": "10.0.0.1", "description": "inline"},
+            ],
+            "static_records_dir": "/config/records.d/",
+        }
+        f = tmp_path / "config.yml"
+        f.write_text(yaml.dump(cfg))
+        result = load_config(f)
+        assert isinstance(result, SidecarConfig)
+        assert len(result.static_records) == 1
+        assert result.static_records_dir == "/config/records.d/"
