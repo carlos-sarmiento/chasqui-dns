@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -103,8 +104,8 @@ def create_app(config: ServerConfig) -> FastAPI:
         return [h.model_dump() for h in hosts]
 
     @app.get("/api/v1/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    async def health() -> dict[str, Any]:
+        return {"status": "ok", "hostname": socket.gethostname()}
 
     # Serve Web UI
     @app.get("/")
