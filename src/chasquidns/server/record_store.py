@@ -8,7 +8,8 @@ from collections.abc import Callable, Coroutine
 from datetime import datetime, timezone
 from typing import Any
 
-from ..models import DnsRecord, HostReport, HostStatus
+from ..models import DnsRecord, HostReport, HostStatus, RecordType
+from .cname_validator import validate_records
 
 
 class RecordStore:
@@ -28,13 +29,29 @@ class RecordStore:
         self._hosts: dict[str, tuple[float, datetime, str, list[DnsRecord]]] = {}
 
     async def update(self, report: HostReport) -> None:
-        """Process a sidecar report — replace that host's record set."""
+        """Process a sidecar report — replace that host's record set.
+
+        CNAME records are validated: their target must resolve to A/AAAA.
+        If a CNAME target is unresolvable:
+        - Existing domain → refreshed with old record (keeps serving)
+        - New domain → dropped (not registered)
+        """
+        # Build a map of existing records by domain for this host
+        existing: dict[str, DnsRecord] = {}
+        async with self._lock:
+            if report.host_id in self._hosts:
+                for r in self._hosts[report.host_id][3]:
+                    existing[r.domain] = r
+
+        # Validate CNAME targets — validator handles preservation
+        validated = await validate_records(list(report.records), existing)
+
         async with self._lock:
             self._hosts[report.host_id] = (
                 time.monotonic(),
                 datetime.now(timezone.utc),
                 report.host_ip,
-                list(report.records),
+                validated,
             )
         if self._on_change:
             await self._on_change()
