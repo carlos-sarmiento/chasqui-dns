@@ -48,9 +48,18 @@ tr:hover td{background:rgba(108,123,255,0.04)}
 const API_POLL=5000;
 let allRecords=[],allHosts=[];
 
+// Derive API base from current page URL so it works behind reverse proxies with subpaths.
+// If page is at /chasqui/ or /chasqui, API calls go to /chasqui/api/v1/...
+// If page is at /, API calls go to /api/v1/... (direct access)
+const API_BASE=(()=>{
+  let p=window.location.pathname;
+  p=p.replace(/\/index\.html$/,'').replace(/\/+$/,'');
+  return p;
+})();
+
 async function fetchData(){
   try{
-    const[rRes,hRes]=await Promise.all([fetch('/api/v1/records'),fetch('/api/v1/hosts')]);
+    const[rRes,hRes]=await Promise.all([fetch(API_BASE+'/api/v1/records'),fetch(API_BASE+'/api/v1/hosts')]);
     allRecords=await rRes.json();allHosts=await hRes.json();
     document.getElementById('status').textContent=`${allRecords.length} records · ${allHosts.length} hosts · updated ${new Date().toLocaleTimeString()}`;
     render();
