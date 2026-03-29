@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from ..config import ServerConfig
 from ..log import get_logger
-from ..models import DnsRecord, HostReport, HostStatus
+from ..models import DnsRecord, HostReport, HostStatus, RecordSource, RecordType
 from ..plugins.registry import PluginRegistry
 from .record_store import RecordStore
 from .tailer import Tailer
@@ -50,6 +50,77 @@ async def _on_records_changed() -> None:
     await _registry.process_records(records)
 
 
+async def _seed_from_zone_file(zone_path: str, store: RecordStore) -> None:
+    """Import records from a zone file to seed the store on startup."""
+    path = Path(zone_path)
+    if not path.exists():
+        log.debug("zone file not found, skipping seed", path=zone_path)
+        return
+
+    records_by_host: dict[str, list[DnsRecord]] = {}
+    current_host = "zone-import"
+
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Track host group headers: "; === host.name ==="
+        if line.startswith("; ===") and line.endswith("==="):
+            current_host = line.strip("; =").strip()
+            continue
+        if line.startswith(";"):
+            continue
+
+        # Parse: domain  TYPE  target  ; source | description
+        comment = ""
+        if ";" in line:
+            line, comment = line.split(";", 1)
+            comment = comment.strip()
+
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+
+        domain, rtype, target = parts[0], parts[1], parts[2]
+        try:
+            record_type = RecordType(rtype)
+        except ValueError:
+            continue
+
+        # Parse comment for source and description
+        source = RecordSource.DOCKER
+        description = ""
+        if comment:
+            comment_parts = [p.strip() for p in comment.split("|")]
+            if comment_parts:
+                try:
+                    source = RecordSource(comment_parts[0])
+                except ValueError:
+                    pass
+                if len(comment_parts) > 1:
+                    description = comment_parts[1]
+
+        record = DnsRecord(
+            domain=domain,
+            record_type=record_type,
+            target=target,
+            source=source,
+            host_id=current_host,
+            description=description,
+        )
+        records_by_host.setdefault(current_host, []).append(record)
+
+    total = sum(len(recs) for recs in records_by_host.values())
+    if not total:
+        return
+
+    for host_id, records in records_by_host.items():
+        report = HostReport(host_id=host_id, records=records)
+        await store.update(report)
+
+    log.info("zone file imported", path=zone_path, records=total, hosts=len(records_by_host))
+
+
 def create_app(config: ServerConfig) -> FastAPI:
     global _store, _config, _registry
 
@@ -66,6 +137,9 @@ def create_app(config: ServerConfig) -> FastAPI:
         # Configure and start plugins
         assert _registry is not None and _config is not None and _store is not None
         await _registry.configure_from_config(_config.plugins)
+        # Seed records from zone file if available
+        if _config.plugins.dns_zone_file:
+            await _seed_from_zone_file(_config.plugins.dns_zone_file.target_file, _store)
         asyncio.create_task(_store.start_staleness_checker())
         if _config.tailing:
             tailer = Tailer(_config.tailing, _store)
