@@ -19,6 +19,7 @@ plugins:
     upstream_server_ip: 10.0.50.1
     upstream_server_port: 53
     forward_unmatched: true
+    upstream_cache_ttl: 30
     rewritten_domains:
       corp.example: lan.example
     flatten_cnames: true
@@ -29,3 +30,9 @@ plugins:
   # print_all_labels:
   #   target_file: /config/labels.txt
   #   run_once: true
+
+# tailing:
+#   url: "http://10.0.50.7:8080"
+#   api_key: "your-shared-secret-here"
+#   interval: 5
+#   host_id: "tailed"

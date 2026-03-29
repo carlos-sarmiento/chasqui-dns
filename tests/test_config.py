@@ -39,7 +39,7 @@ class TestServerConfig:
                 plugins=PluginsConfig(
                     dnsserver=DnsServerPluginConfig(
                         port=53, upstream_server_ip="8.8.8.8", upstream_server_port=53,
-                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False,
+                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False, upstream_cache_ttl=60,
                     )
                 ),
             )  # type: ignore[call-arg]
@@ -54,7 +54,7 @@ class TestServerConfig:
                 plugins=PluginsConfig(
                     dnsserver=DnsServerPluginConfig(
                         port=53, upstream_server_ip="8.8.8.8", upstream_server_port=53,
-                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False,
+                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False, upstream_cache_ttl=60,
                     )
                 ),
             )  # type: ignore[call-arg]
@@ -69,7 +69,7 @@ class TestServerConfig:
                 plugins=PluginsConfig(
                     dnsserver=DnsServerPluginConfig(
                         port=53, upstream_server_ip="8.8.8.8", upstream_server_port=53,
-                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False,
+                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False, upstream_cache_ttl=60,
                     )
                 ),
             )  # type: ignore[call-arg]
@@ -84,7 +84,7 @@ class TestServerConfig:
                 plugins=PluginsConfig(
                     dnsserver=DnsServerPluginConfig(
                         port=53, upstream_server_ip="8.8.8.8", upstream_server_port=53,
-                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False,
+                        forward_unmatched=True, rewritten_domains={}, flatten_cnames=True, log_queries=False, upstream_cache_ttl=60,
                     )
                 ),
             )  # type: ignore[call-arg]
@@ -203,6 +203,7 @@ class TestLoadConfig:
                     "rewritten_domains": {},
                     "flatten_cnames": False,
                     "log_queries": True,
+                    "upstream_cache_ttl": 60,
                 }
             },
         }

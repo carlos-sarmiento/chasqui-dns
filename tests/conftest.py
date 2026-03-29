@@ -29,6 +29,7 @@ def dns_plugin_config() -> DnsServerPluginConfig:
         rewritten_domains={},
         flatten_cnames=True,
         log_queries=False,
+        upstream_cache_ttl=60,
     )
 
 

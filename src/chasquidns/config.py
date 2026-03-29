@@ -40,6 +40,7 @@ class DnsServerPluginConfig(BaseModel):
     rewritten_domains: dict[str, str]
     flatten_cnames: bool
     log_queries: bool
+    upstream_cache_ttl: int
 
 
 class ZoneFilePluginConfig(BaseModel):
@@ -64,6 +65,13 @@ class PluginsConfig(BaseModel):
         return self
 
 
+class TailingConfig(BaseModel):
+    url: str
+    api_key: str | None = None
+    interval: int
+    host_id: str
+
+
 class ServerConfig(BaseModel):
     mode: str
     log_level: str
@@ -71,6 +79,7 @@ class ServerConfig(BaseModel):
     auth: AuthConfig
     staleness: StalenessConfig
     plugins: PluginsConfig
+    tailing: TailingConfig | None = None
 
 
 # ── Sidecar config ─────────────────────────────────────────────────

@@ -48,6 +48,9 @@ class DnsServerPlugin(ChasquiPlugin):
         self._flatten_cnames: bool = True
         self._log_queries: bool = False
         self._rewrite_rules: dict[str, str] = {}
+        self._cache_ttl: int = 0
+        # (domain, qtype) → (expiry_monotonic, answer_records)
+        self._cache: dict[tuple[str, int], tuple[float, list[RR]]] = {}
         # domain → list of (record_type, target, container_info)
         self._records: dict[str, list[tuple[RecordType, str, str]]] = {}
         self._server_task: asyncio.Task[None] | None = None
@@ -63,6 +66,7 @@ class DnsServerPlugin(ChasquiPlugin):
         self._flatten_cnames = config.get("flatten_cnames", True)
         self._log_queries = config.get("log_queries", False)
         self._rewrite_rules = config.get("rewritten_domains", {})
+        self._cache_ttl = config.get("upstream_cache_ttl", 0)
 
         log.info(
             "DNS server configuring",
@@ -270,6 +274,19 @@ class DnsServerPlugin(ChasquiPlugin):
         if not self._upstream_ip:
             return []
 
+        # Check cache
+        if self._cache_ttl > 0:
+            cache_key = (domain, qtype)
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                expiry, records = cached
+                if time.monotonic() < expiry:
+                    if self._log_queries:
+                        log.debug("dns.cache_hit", request_id=request_id, domain=domain)
+                    return records
+                else:
+                    del self._cache[cache_key]
+
         try:
             # Build DNS query packet
             q = DnsLibRecord(
@@ -285,7 +302,13 @@ class DnsServerPlugin(ChasquiPlugin):
             )
 
             response = DnsLibRecord.parse(response_data)
-            return list(response.rr)
+            results = list(response.rr)
+
+            # Cache positive results only
+            if results and self._cache_ttl > 0:
+                self._cache[(domain, qtype)] = (time.monotonic() + self._cache_ttl, results)
+
+            return results
         except asyncio.TimeoutError:
             if self._log_queries:
                 log.warning("dns.upstream_timeout", request_id=request_id, domain=domain)

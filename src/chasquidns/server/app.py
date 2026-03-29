@@ -20,6 +20,7 @@ from ..log import get_logger
 from ..models import DnsRecord, HostReport, HostStatus
 from ..plugins.registry import PluginRegistry
 from .record_store import RecordStore
+from .tailer import Tailer
 
 _store: RecordStore | None = None
 _config: ServerConfig | None = None
@@ -66,6 +67,9 @@ def create_app(config: ServerConfig) -> FastAPI:
         assert _registry is not None and _config is not None and _store is not None
         await _registry.configure_from_config(_config.plugins)
         asyncio.create_task(_store.start_staleness_checker())
+        if _config.tailing:
+            tailer = Tailer(_config.tailing, _store)
+            asyncio.create_task(tailer.start())
         log.info("server started")
         try:
             yield
