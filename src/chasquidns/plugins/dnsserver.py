@@ -120,8 +120,6 @@ class DnsServerPlugin(ChasquiPlugin):
 
         # AAAA → empty NOERROR
         if qtype == QTYPE.AAAA:
-            if self._log_queries:
-                log.debug("dns.aaaa_empty", request_id=request_id, domain=qname)
             reply.header.rcode = RCODE.NOERROR
             self._send_reply(reply, addr)
             self._log_query_info(qname, qtype, "NOERROR")
