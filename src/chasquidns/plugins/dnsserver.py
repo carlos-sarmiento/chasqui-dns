@@ -1,5 +1,7 @@
 """DNS server plugin — full-featured DNS server using dnslib.
 
+Supports SO_REUSEPORT multi-process mode for high throughput.
+
 Carries forward V1 behavior:
 - A/CNAME record resolution from the record store
 - Upstream forwarding for unmatched queries
@@ -13,9 +15,12 @@ Carries forward V1 behavior:
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
+import os
+import pickle
 import socket
 import time
-import uuid
+from multiprocessing.connection import Connection
 from typing import Any
 
 from dnslib import QTYPE, RCODE, RR, A, CNAME, DNSHeader, DNSQuestion, DNSRecord as DnsLibRecord
@@ -26,6 +31,30 @@ from .base import ChasquiPlugin
 
 log = get_logger("plugins.dnsserver")
 
+# Pre-generate request IDs from urandom for speed (avoid uuid4 syscall per query)
+_REQ_ID_BATCH_SIZE = 4096
+_req_id_pool: list[str] = []
+_req_id_idx = 0
+
+
+def _refill_req_ids() -> None:
+    global _req_id_pool, _req_id_idx
+    raw = os.urandom(_REQ_ID_BATCH_SIZE * 4)
+    _req_id_pool = [raw[i:i + 4].hex() for i in range(0, len(raw), 4)]
+    _req_id_idx = 0
+
+
+def _next_req_id() -> str:
+    global _req_id_idx
+    if _req_id_idx >= len(_req_id_pool):
+        _refill_req_ids()
+    rid = _req_id_pool[_req_id_idx]
+    _req_id_idx += 1
+    return rid
+
+
+_refill_req_ids()
+
 # QTYPE constants not always in dnslib
 QTYPE_HTTPS = 65
 
@@ -33,73 +62,206 @@ QTYPE_HTTPS = 65
 _QUERY_LOG_INTERVAL = 60
 
 
-class DnsServerPlugin(ChasquiPlugin):
-    """Full DNS server plugin using dnslib with UDP transport."""
+def _build_record_caches(
+    records: list[tuple[str, str, str, str]],
+) -> tuple[
+    dict[str, list[tuple[RecordType, str, str]]],
+    dict[str, list[RR]],
+    set[str],
+]:
+    """Build record lookup structures from serialized record tuples.
 
-    @property
-    def name(self) -> str:
-        return "dnsserver"
+    Args:
+        records: list of (domain, record_type_value, target, container_name)
 
-    def __init__(self) -> None:
-        self._port: int = 5053
-        self._upstream_ip: str = ""
-        self._upstream_port: int = 53
-        self._forward_unmatched: bool = True
-        self._flatten_cnames: bool = True
-        self._log_queries: bool = False
-        self._rewrite_rules: dict[str, str] = {}
-        self._cache_ttl: int = 0
-        # (domain, qtype) → (expiry_monotonic, answer_records)
-        self._cache: dict[tuple[str, int], tuple[float, list[RR]]] = {}
-        # domain → list of (record_type, target, container_info)
-        self._records: dict[str, list[tuple[RecordType, str, str]]] = {}
-        self._server_task: asyncio.Task[None] | None = None
-        self._transport: asyncio.DatagramTransport | None = None
-        # (domain, qtype) → (rcode_name, last_info_log_time)
-        self._query_log_state: dict[tuple[str, int], tuple[str, float]] = {}
+    Returns:
+        (records_dict, a_record_cache, cname_domains)
+    """
+    records_dict: dict[str, list[tuple[RecordType, str, str]]] = {}
+    a_cache: dict[str, list[RR]] = {}
+    cname_domains: set[str] = set()
 
-    async def configure(self, config: dict) -> None:
-        self._port = config.get("port", 5053)
-        self._upstream_ip = config.get("upstream_server_ip", "")
-        self._upstream_port = config.get("upstream_server_port", 53)
-        self._forward_unmatched = config.get("forward_unmatched", True)
-        self._flatten_cnames = config.get("flatten_cnames", True)
-        self._log_queries = config.get("log_queries", False)
-        self._rewrite_rules = config.get("rewritten_domains", {})
-        self._cache_ttl = config.get("upstream_cache_ttl", 0)
+    for domain, rtype_val, target, cname in records:
+        rtype = RecordType(rtype_val)
+        records_dict.setdefault(domain, []).append((rtype, target, cname))
 
-        log.info(
-            "DNS server configuring",
-            port=self._port,
-            upstream=f"{self._upstream_ip}:{self._upstream_port}" if self._upstream_ip else "none",
-            forward_unmatched=self._forward_unmatched,
-            flatten_cnames=self._flatten_cnames,
-            rewrites=list(self._rewrite_rules.keys()),
-        )
+    for domain, recs in records_dict.items():
+        a_records = []
+        has_cname = False
+        for rec_type, target, _ in recs:
+            if rec_type == RecordType.A:
+                a_records.append(RR(domain, QTYPE.A, rdata=A(target), ttl=60))
+            elif rec_type == RecordType.CNAME:
+                has_cname = True
+        if has_cname:
+            cname_domains.add(domain)
+        if a_records:
+            a_cache[domain] = a_records
 
-        self._server_task = asyncio.create_task(self._start_server())
+    return records_dict, a_cache, cname_domains
 
-    async def _start_server(self) -> None:
+
+def _serialize_records(records: list[DnsRecord]) -> list[tuple[str, str, str, str]]:
+    """Serialize DnsRecord list to pickle-safe tuples."""
+    return [
+        (r.domain.rstrip("."), r.record_type.value, r.target, r.container_name)
+        for r in records
+    ]
+
+
+# ── Worker process ────────────────────────────────────────────────
+
+
+def _create_reuseport_socket(port: int) -> socket.socket:
+    """Create a UDP socket with SO_REUSEPORT and large buffers."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+    sock.setblocking(False)
+    sock.bind(("0.0.0.0", port))
+    return sock
+
+
+def _dns_worker(
+    worker_id: int,
+    port: int,
+    upstream_ip: str,
+    upstream_port: int,
+    forward_unmatched: bool,
+    flatten_cnames: bool,
+    log_queries: bool,
+    rewrite_rules: dict[str, str],
+    cache_ttl: int,
+    pipe: Connection,
+) -> None:
+    """DNS worker process entry point. Runs its own event loop."""
+    # Each worker gets its own DnsEngine and event loop
+    engine = _DnsEngine(
+        upstream_ip=upstream_ip,
+        upstream_port=upstream_port,
+        forward_unmatched=forward_unmatched,
+        flatten_cnames=flatten_cnames,
+        log_queries=log_queries,
+        rewrite_rules=rewrite_rules,
+        cache_ttl=cache_ttl,
+    )
+
+    async def _run() -> None:
         loop = asyncio.get_running_loop()
 
-        class _Protocol(asyncio.DatagramProtocol):
-            def __init__(self, plugin: DnsServerPlugin) -> None:
-                self.plugin = plugin
+        # Create SO_REUSEPORT socket
+        sock = _create_reuseport_socket(port)
 
+        class _Protocol(asyncio.DatagramProtocol):
             def connection_made(self, transport: asyncio.DatagramTransport) -> None:  # type: ignore[override]
-                self.plugin._transport = transport
+                engine.transport = transport
 
             def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-                asyncio.ensure_future(self.plugin._handle_query(data, addr))
+                if not engine.try_fast_reply(data, addr):
+                    asyncio.ensure_future(engine.handle_query(data, addr))
 
-        transport, _ = await loop.create_datagram_endpoint(
-            lambda: _Protocol(self),
-            local_addr=("0.0.0.0", self._port),
+        await loop.create_datagram_endpoint(
+            _Protocol, sock=sock,
         )
-        log.info("DNS server listening", port=self._port)
 
-    async def _handle_query(self, data: bytes, addr: tuple[str, int]) -> None:
-        request_id = uuid.uuid4().hex[:8]
+        # Watch pipe for record updates
+        pipe_reader = asyncio.StreamReader()
+        pipe_fd = pipe.fileno()
+
+        def _on_pipe_readable() -> None:
+            try:
+                if pipe.poll(0):
+                    msg = pipe.recv()
+                    if msg is None:
+                        # Shutdown signal
+                        loop.stop()
+                        return
+                    engine.update_records(msg)
+            except (EOFError, OSError):
+                loop.stop()
+
+        loop.add_reader(pipe_fd, _on_pipe_readable)
+
+        # Block forever
+        await asyncio.Event().wait()
+
+    asyncio.run(_run())
+
+
+# ── DNS Engine (shared logic for both single-process and worker mode) ─
+
+
+class _DnsEngine:
+    """Core DNS resolution logic, used by both the plugin and worker processes."""
+
+    def __init__(
+        self,
+        upstream_ip: str,
+        upstream_port: int,
+        forward_unmatched: bool,
+        flatten_cnames: bool,
+        log_queries: bool,
+        rewrite_rules: dict[str, str],
+        cache_ttl: int,
+    ) -> None:
+        self._upstream_ip = upstream_ip
+        self._upstream_port = upstream_port
+        self._forward_unmatched = forward_unmatched
+        self._flatten_cnames = flatten_cnames
+        self._log_queries = log_queries
+        self._rewrite_rules = rewrite_rules
+        self._cache_ttl = cache_ttl
+        self._cache: dict[tuple[str, int], tuple[float, list[RR]]] = {}
+        self._records: dict[str, list[tuple[RecordType, str, str]]] = {}
+        self._a_record_cache: dict[str, list[RR]] = {}
+        self._cname_domains: set[str] = set()
+        self._query_log_state: dict[tuple[str, int], tuple[str, float]] = {}
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def update_records(self, serialized: list[tuple[str, str, str, str]]) -> None:
+        """Rebuild caches from serialized record tuples."""
+        self._records, self._a_record_cache, self._cname_domains = (
+            _build_record_caches(serialized)
+        )
+
+    def try_fast_reply(self, data: bytes, addr: tuple[str, int]) -> bool:
+        """Synchronous fast path for A queries hitting the local cache."""
+        try:
+            request = DnsLibRecord.parse(data)
+        except Exception:
+            return True
+
+        if not request.questions:
+            return True
+
+        q = request.questions[0]
+        qtype = q.qtype
+
+        if qtype != QTYPE.A:
+            return False
+
+        qname = str(q.qname).rstrip(".")
+        cached_a = self._a_record_cache.get(qname)
+
+        if cached_a is None:
+            if qname in self._cname_domains:
+                return False
+            if self._forward_unmatched:
+                return False
+            reply = request.reply()
+            reply.header.rcode = RCODE.NXDOMAIN
+            self._send_reply(reply, addr)
+            return True
+
+        reply = request.reply()
+        for rr in cached_a:
+            reply.add_answer(rr)
+        reply.header.rcode = RCODE.NOERROR
+        self._send_reply(reply, addr)
+        return True
+
+    async def handle_query(self, data: bytes, addr: tuple[str, int]) -> None:
         try:
             request = DnsLibRecord.parse(data)
         except Exception:
@@ -111,80 +273,64 @@ class DnsServerPlugin(ChasquiPlugin):
         q = request.questions[0]
         qname = str(q.qname).rstrip(".")
         qtype = q.qtype
-        qtype_name = QTYPE.get(qtype, str(qtype))
-
-        if self._log_queries:
-            log.debug("dns.query", request_id=request_id, domain=qname, type=qtype_name, client=addr[0])
+        logging = self._log_queries
+        request_id = _next_req_id() if logging else ""
 
         reply = request.reply()
 
-        # AAAA → empty NOERROR
         if qtype == QTYPE.AAAA:
             reply.header.rcode = RCODE.NOERROR
             self._send_reply(reply, addr)
-            self._log_query_info(qname, qtype, "NOERROR")
             return
 
-        # HTTPS (type 65) → empty NOERROR
         if qtype == QTYPE_HTTPS:
-            if self._log_queries:
-                log.debug("dns.https_empty", request_id=request_id, domain=qname)
             reply.header.rcode = RCODE.NOERROR
             self._send_reply(reply, addr)
-            self._log_query_info(qname, qtype, "NOERROR")
             return
 
-        # Only handle A and CNAME from our store; forward everything else
         if qtype not in (QTYPE.A, QTYPE.CNAME):
-            if self._log_queries:
-                log.debug("dns.forward_other_type", request_id=request_id, domain=qname, type=qtype_name)
             answers = await self._forward_query(qname, qtype, request_id)
             if answers:
                 for rr in answers:
                     reply.add_answer(rr)
-                rcode = "NOERROR"
             else:
                 reply.header.rcode = RCODE.NXDOMAIN
-                rcode = "NXDOMAIN"
             self._send_reply(reply, addr)
-            self._log_query_info(qname, qtype, rcode)
             return
 
-        # Check our records
-        records = self._records.get(qname)
-        if records:
-            for rec_type, target, container_info in records:
-                if self._log_queries:
-                    log.debug("dns.match", request_id=request_id, domain=qname, target=target, container=container_info)
+        cached_a = self._a_record_cache.get(qname)
+        if cached_a is not None:
+            for rr in cached_a:
+                reply.add_answer(rr)
 
-                if rec_type == RecordType.CNAME:
-                    rrs = await self._resolve_cname(qname, target, request_id)
-                    for rr in rrs:
-                        reply.add_answer(rr)
-                elif rec_type == RecordType.A:
-                    reply.add_answer(RR(qname, QTYPE.A, rdata=A(target), ttl=60))
-        elif self._forward_unmatched:
-            if self._log_queries:
-                log.debug("dns.forward_unmatched", request_id=request_id, domain=qname)
+        if qname in self._cname_domains:
+            records = self._records.get(qname)
+            if records:
+                for rec_type, target, _ in records:
+                    if rec_type == RecordType.CNAME:
+                        rrs = await self._resolve_cname(qname, target, request_id)
+                        for rr in rrs:
+                            reply.add_answer(rr)
+
+        has_local = cached_a is not None or qname in self._cname_domains
+        if not has_local and self._forward_unmatched:
             answers = await self._forward_query(qname, qtype, request_id)
             if answers:
                 for rr in answers:
                     reply.add_answer(rr)
 
         if not reply.rr:
-            if self._log_queries:
-                log.debug("dns.nxdomain", request_id=request_id, domain=qname)
             reply.header.rcode = RCODE.NXDOMAIN
-            rcode = "NXDOMAIN"
         else:
             reply.header.rcode = RCODE.NOERROR
-            rcode = "NOERROR"
 
         self._send_reply(reply, addr)
-        self._log_query_info(qname, qtype, rcode)
+
+    def _send_reply(self, reply: DnsLibRecord, addr: tuple[str, int]) -> None:
+        if self.transport:
+            self.transport.sendto(reply.pack(), addr)
 
     def _log_query_info(self, domain: str, qtype: int, rcode: str) -> None:
-        """Log query at info level on status change or once per minute."""
         if not self._log_queries:
             return
         now = time.monotonic()
@@ -200,34 +346,24 @@ class DnsServerPlugin(ChasquiPlugin):
             log.info("dns.query", domain=domain, type=qtype_name, status=rcode, **extra)
             self._query_log_state[key] = (rcode, now)
 
-    def _send_reply(self, reply: DnsLibRecord, addr: tuple[str, int]) -> None:
-        if self._transport:
-            self._transport.sendto(reply.pack(), addr)
-
     async def _forward_query(self, domain: str, qtype: int, request_id: str) -> list[RR]:
-        """Forward a query upstream, handling domain rewriting."""
         if not self._forward_unmatched or not self._upstream_ip:
             return []
 
-        # Check for domain rewriting
         rewritten_domain = None
         for source_domain, target_domain in self._rewrite_rules.items():
             if domain == source_domain or domain.endswith("." + source_domain):
                 rewritten_domain = domain.replace(source_domain, target_domain)
-                if self._log_queries:
-                    log.debug("dns.rewrite", request_id=request_id, original=domain, rewritten=rewritten_domain)
                 break
 
         if rewritten_domain:
             return await self._forward_rewritten_query(domain, rewritten_domain, qtype, request_id)
 
-        # Straight forward
         return await self._upstream_resolve(domain, qtype, request_id)
 
     async def _forward_rewritten_query(
         self, original: str, rewritten: str, qtype: int, request_id: str
     ) -> list[RR]:
-        """Forward with domain rewriting + optional CNAME flattening."""
         upstream_answers = await self._upstream_resolve(rewritten, qtype, request_id)
         if not upstream_answers:
             return []
@@ -238,7 +374,6 @@ class DnsServerPlugin(ChasquiPlugin):
 
         for rr in upstream_answers:
             if self._flatten_cnames:
-                # Replace the domain name with original in A records
                 if rr.rtype == QTYPE.A:
                     results.append(RR(original, QTYPE.A, rdata=rr.rdata, ttl=rr.ttl))
             else:
@@ -247,7 +382,6 @@ class DnsServerPlugin(ChasquiPlugin):
         return results
 
     async def _resolve_cname(self, original: str, target: str, request_id: str) -> list[RR]:
-        """Resolve a CNAME, optionally flattening to A records."""
         results: list[RR] = []
 
         if not self._flatten_cnames:
@@ -255,9 +389,6 @@ class DnsServerPlugin(ChasquiPlugin):
 
         if self._upstream_ip:
             upstream = await self._upstream_resolve(target, QTYPE.A, request_id)
-            if self._log_queries:
-                log.debug("dns.cname_resolve", request_id=request_id, original=original, target=target, answers=len(upstream))
-
             for rr in upstream:
                 if self._flatten_cnames:
                     if rr.rtype == QTYPE.A:
@@ -268,32 +399,26 @@ class DnsServerPlugin(ChasquiPlugin):
         return results
 
     async def _upstream_resolve(self, domain: str, qtype: int, request_id: str) -> list[RR]:
-        """Send a DNS query upstream and parse the response."""
         if not self._upstream_ip:
             return []
 
-        # Check cache
         if self._cache_ttl > 0:
             cache_key = (domain, qtype)
             cached = self._cache.get(cache_key)
             if cached is not None:
                 expiry, records = cached
                 if time.monotonic() < expiry:
-                    if self._log_queries:
-                        log.debug("dns.cache_hit", request_id=request_id, domain=domain)
                     return records
                 else:
                     del self._cache[cache_key]
 
         try:
-            # Build DNS query packet
             q = DnsLibRecord(
                 DNSHeader(id=0, qr=0, rd=1),
                 q=DNSQuestion(domain, qtype),
             )
             query_data = q.pack()
 
-            loop = asyncio.get_running_loop()
             response_data = await asyncio.wait_for(
                 self._udp_query(query_data, self._upstream_ip, self._upstream_port),
                 timeout=5.0,
@@ -302,14 +427,11 @@ class DnsServerPlugin(ChasquiPlugin):
             response = DnsLibRecord.parse(response_data)
             results = list(response.rr)
 
-            # Cache positive results only
             if results and self._cache_ttl > 0:
                 self._cache[(domain, qtype)] = (time.monotonic() + self._cache_ttl, results)
 
             return results
         except asyncio.TimeoutError:
-            if self._log_queries:
-                log.warning("dns.upstream_timeout", request_id=request_id, domain=domain)
             return []
         except Exception as e:
             log.error("dns.upstream_error", request_id=request_id, domain=domain, error=str(e))
@@ -317,36 +439,189 @@ class DnsServerPlugin(ChasquiPlugin):
 
     @staticmethod
     async def _udp_query(data: bytes, ip: str, port: int) -> bytes:
-        """Send a UDP DNS query and receive the response."""
         loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bytes] = loop.create_future()
 
-        def _sync_query() -> bytes:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(5)
-            try:
-                sock.sendto(data, (ip, port))
-                response, _ = sock.recvfrom(4096)
-                return response
-            finally:
-                sock.close()
+        class _UdpClient(asyncio.DatagramProtocol):
+            def __init__(self) -> None:
+                self.transport: asyncio.DatagramTransport | None = None
 
-        return await loop.run_in_executor(None, _sync_query)
+            def connection_made(self, transport: asyncio.DatagramTransport) -> None:  # type: ignore[override]
+                self.transport = transport
+                transport.sendto(data)
+
+            def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+                if not fut.done():
+                    fut.set_result(data)
+                if self.transport:
+                    self.transport.close()
+
+            def error_received(self, exc: Exception) -> None:
+                if not fut.done():
+                    fut.set_exception(exc)
+                if self.transport:
+                    self.transport.close()
+
+            def connection_lost(self, exc: Exception | None) -> None:
+                if not fut.done():
+                    fut.set_exception(exc or ConnectionError("connection lost"))
+
+        transport, _ = await loop.create_datagram_endpoint(
+            _UdpClient, remote_addr=(ip, port)
+        )
+        try:
+            return await fut
+        finally:
+            transport.close()
+
+
+# ── Plugin (main process) ────────────────────────────────────────
+
+
+class DnsServerPlugin(ChasquiPlugin):
+    """Full DNS server plugin using dnslib with UDP transport.
+
+    Supports multi-process mode via SO_REUSEPORT for high throughput.
+    """
+
+    @property
+    def name(self) -> str:
+        return "dnsserver"
+
+    def __init__(self) -> None:
+        self._port: int = 5053
+        self._workers_count: int = 0
+        self._engine: _DnsEngine | None = None
+        self._worker_procs: list[multiprocessing.Process] = []
+        self._worker_pipes: list[Connection] = []
+        self._last_serialized: list[tuple[str, str, str, str]] | None = None
+        self._server_task: asyncio.Task[None] | None = None
+
+    async def configure(self, config: dict) -> None:
+        self._port = config.get("port", 5053)
+        workers = config.get("workers", 0)
+        if workers == 0:
+            workers = os.cpu_count() or 4
+
+        upstream_ip = config.get("upstream_server_ip", "")
+        upstream_port = config.get("upstream_server_port", 53)
+        forward_unmatched = config.get("forward_unmatched", True)
+        flatten_cnames = config.get("flatten_cnames", True)
+        log_queries = config.get("log_queries", False)
+        rewrite_rules = config.get("rewritten_domains", {})
+        cache_ttl = config.get("upstream_cache_ttl", 0)
+
+        log.info(
+            "DNS server configuring",
+            port=self._port,
+            workers=workers,
+            upstream=f"{upstream_ip}:{upstream_port}" if upstream_ip else "none",
+            forward_unmatched=forward_unmatched,
+            flatten_cnames=flatten_cnames,
+            rewrites=list(rewrite_rules.keys()),
+        )
+
+        if workers <= 1:
+            # Single-process mode — run DNS engine in the main process
+            self._workers_count = 0
+            self._engine = _DnsEngine(
+                upstream_ip=upstream_ip,
+                upstream_port=upstream_port,
+                forward_unmatched=forward_unmatched,
+                flatten_cnames=flatten_cnames,
+                log_queries=log_queries,
+                rewrite_rules=rewrite_rules,
+                cache_ttl=cache_ttl,
+            )
+            self._server_task = asyncio.create_task(self._start_single_server())
+        else:
+            # Multi-process mode — spawn worker processes
+            self._workers_count = workers
+            for i in range(workers):
+                parent_conn, child_conn = multiprocessing.Pipe()
+                proc = multiprocessing.Process(
+                    target=_dns_worker,
+                    args=(
+                        i,
+                        self._port,
+                        upstream_ip,
+                        upstream_port,
+                        forward_unmatched,
+                        flatten_cnames,
+                        log_queries,
+                        rewrite_rules,
+                        cache_ttl,
+                        child_conn,
+                    ),
+                    daemon=True,
+                    name=f"dns-worker-{i}",
+                )
+                proc.start()
+                child_conn.close()  # Parent doesn't need the child end
+                self._worker_procs.append(proc)
+                self._worker_pipes.append(parent_conn)
+            log.info("DNS workers started", count=workers, port=self._port)
+
+    async def _start_single_server(self) -> None:
+        """Single-process mode: bind UDP socket with SO_REUSEPORT and serve."""
+        assert self._engine is not None
+        loop = asyncio.get_running_loop()
+        engine = self._engine
+
+        class _Protocol(asyncio.DatagramProtocol):
+            def connection_made(self, transport: asyncio.DatagramTransport) -> None:  # type: ignore[override]
+                engine.transport = transport
+                sock = transport.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+                    except OSError:
+                        pass
+
+            def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+                if not engine.try_fast_reply(data, addr):
+                    asyncio.ensure_future(engine.handle_query(data, addr))
+
+        transport, _ = await loop.create_datagram_endpoint(
+            _Protocol,
+            local_addr=("0.0.0.0", self._port),
+        )
+        log.info("DNS server listening", port=self._port, mode="single")
 
     async def process_records(self, records: list[DnsRecord]) -> None:
-        """Update the internal record map from the aggregated record store."""
-        new_records: dict[str, list[tuple[RecordType, str, str]]] = {}
-        for r in records:
-            domain = r.domain.rstrip(".")
-            if domain not in new_records:
-                new_records[domain] = []
-            new_records[domain].append((r.record_type, r.target, r.container_name))
+        """Update records in the engine or push to worker processes."""
+        serialized = _serialize_records(records)
+        self._last_serialized = serialized
 
-        self._records = new_records
-        log.debug("dns records updated", domains=len(new_records))
+        if self._engine is not None:
+            # Single-process mode
+            self._engine.update_records(serialized)
+        else:
+            # Multi-process mode — push to all workers
+            for pipe in self._worker_pipes:
+                try:
+                    pipe.send(serialized)
+                except (BrokenPipeError, OSError):
+                    pass
+
+        log.debug("dns records updated", domains=len(set(r[0] for r in serialized)))
 
     async def shutdown(self) -> None:
-        if self._transport:
-            self._transport.close()
+        # Signal workers to stop
+        for pipe in self._worker_pipes:
+            try:
+                pipe.send(None)
+            except (BrokenPipeError, OSError):
+                pass
+
+        # Wait briefly for graceful exit, then terminate
+        for proc in self._worker_procs:
+            proc.join(timeout=2)
+            if proc.is_alive():
+                proc.terminate()
+
         if self._server_task:
             self._server_task.cancel()
+
         log.info("DNS server stopped")

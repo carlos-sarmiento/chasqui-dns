@@ -41,6 +41,7 @@ class DnsServerPluginConfig(BaseModel):
     flatten_cnames: bool
     log_queries: bool
     upstream_cache_ttl: int
+    workers: int = 0  # 0 = auto (cpu_count), 1 = single-process
 
 
 class ZoneFilePluginConfig(BaseModel):
