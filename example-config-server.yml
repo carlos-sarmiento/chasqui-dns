@@ -24,6 +24,8 @@ plugins:
       corp.example: lan.example
     flatten_cnames: true
     log_queries: true
+    blocked_response_subnets:
+      - 10.99.0.0/16
   dns_zone_file:
     target_file: /config/zones.txt
     allow_duplicates: true

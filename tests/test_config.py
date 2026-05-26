@@ -117,6 +117,23 @@ class TestServerConfig:
         assert cfg.plugins.dns_zone_file is not None
         assert cfg.plugins.dnsserver is None
 
+    def test_dnsserver_blocks_no_subnets_by_default(self, dns_plugin_config: DnsServerPluginConfig) -> None:
+        assert dns_plugin_config.blocked_response_subnets == []
+
+    def test_dnsserver_rejects_invalid_blocked_subnet(self) -> None:
+        with pytest.raises(ValueError):
+            DnsServerPluginConfig(
+                port=53,
+                upstream_server_ip="8.8.8.8",
+                upstream_server_port=53,
+                forward_unmatched=True,
+                rewritten_domains={},
+                flatten_cnames=True,
+                log_queries=False,
+                upstream_cache_ttl=60,
+                blocked_response_subnets=["not-a-cidr"],
+            )
+
 
 class TestSidecarConfig:
     def test_valid_sidecar_config(self, sidecar_config: SidecarConfig) -> None:
@@ -204,6 +221,7 @@ class TestLoadConfig:
                     "flatten_cnames": False,
                     "log_queries": True,
                     "upstream_cache_ttl": 60,
+                    "blocked_response_subnets": ["10.99.0.0/16", "192.168.0.0/16"],
                 }
             },
         }
@@ -213,6 +231,11 @@ class TestLoadConfig:
         assert isinstance(result, ServerConfig)
         assert result.listen.api_port == 9090
         assert result.auth.api_key == "file-key"
+        assert result.plugins.dnsserver is not None
+        assert result.plugins.dnsserver.blocked_response_subnets == [
+            "10.99.0.0/16",
+            "192.168.0.0/16",
+        ]
 
     def test_load_sidecar_config_from_file(self, tmp_path) -> None:
         cfg = {

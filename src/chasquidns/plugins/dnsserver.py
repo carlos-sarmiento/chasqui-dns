@@ -15,11 +15,13 @@ Carries forward V1 behavior:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import multiprocessing
 import os
 import pickle
 import socket
 import time
+from ipaddress import IPv4Network, IPv6Network
 from multiprocessing.connection import Connection
 from typing import Any
 
@@ -60,10 +62,16 @@ QTYPE_HTTPS = 65
 
 # Rate-limit interval for info-level query logs (seconds)
 _QUERY_LOG_INTERVAL = 60
+_BlockedNetwork = IPv4Network | IPv6Network
+
+
+def _parse_blocked_response_subnets(subnets: list[str]) -> list[_BlockedNetwork]:
+    return [ipaddress.ip_network(subnet) for subnet in subnets]
 
 
 def _build_record_caches(
     records: list[tuple[str, str, str, str]],
+    blocked_response_subnets: list[_BlockedNetwork] | None = None,
 ) -> tuple[
     dict[str, list[tuple[RecordType, str, str]]],
     dict[str, list[RR]],
@@ -77,6 +85,7 @@ def _build_record_caches(
     Returns:
         (records_dict, a_record_cache, cname_domains)
     """
+    blocked_response_subnets = blocked_response_subnets or []
     records_dict: dict[str, list[tuple[RecordType, str, str]]] = {}
     a_cache: dict[str, list[RR]] = {}
     cname_domains: set[str] = set()
@@ -90,7 +99,8 @@ def _build_record_caches(
         has_cname = False
         for rec_type, target, _ in recs:
             if rec_type == RecordType.A:
-                a_records.append(RR(domain, QTYPE.A, rdata=A(target), ttl=60))
+                if not _is_blocked_ip(target, blocked_response_subnets):
+                    a_records.append(RR(domain, QTYPE.A, rdata=A(target), ttl=60))
             elif rec_type == RecordType.CNAME:
                 has_cname = True
         if has_cname:
@@ -99,6 +109,18 @@ def _build_record_caches(
             a_cache[domain] = a_records
 
     return records_dict, a_cache, cname_domains
+
+
+def _is_blocked_ip(ip: str, blocked_response_subnets: list[_BlockedNetwork]) -> bool:
+    if not blocked_response_subnets:
+        return False
+
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+
+    return any(address in subnet for subnet in blocked_response_subnets)
 
 
 def _serialize_records(records: list[DnsRecord]) -> list[tuple[str, str, str, str]]:
@@ -133,6 +155,7 @@ def _dns_worker(
     log_queries: bool,
     rewrite_rules: dict[str, str],
     cache_ttl: int,
+    blocked_response_subnets: list[str],
     pipe: Connection,
 ) -> None:
     """DNS worker process entry point. Runs its own event loop."""
@@ -145,6 +168,7 @@ def _dns_worker(
         log_queries=log_queries,
         rewrite_rules=rewrite_rules,
         cache_ttl=cache_ttl,
+        blocked_response_subnets=blocked_response_subnets,
     )
 
     async def _run() -> None:
@@ -204,6 +228,7 @@ class _DnsEngine:
         log_queries: bool,
         rewrite_rules: dict[str, str],
         cache_ttl: int,
+        blocked_response_subnets: list[str] | None = None,
     ) -> None:
         self._upstream_ip = upstream_ip
         self._upstream_port = upstream_port
@@ -212,6 +237,9 @@ class _DnsEngine:
         self._log_queries = log_queries
         self._rewrite_rules = rewrite_rules
         self._cache_ttl = cache_ttl
+        self._blocked_response_subnets = _parse_blocked_response_subnets(
+            blocked_response_subnets if blocked_response_subnets is not None else []
+        )
         self._cache: dict[tuple[str, int], tuple[float, list[RR]]] = {}
         self._records: dict[str, list[tuple[RecordType, str, str]]] = {}
         self._a_record_cache: dict[str, list[RR]] = {}
@@ -222,7 +250,7 @@ class _DnsEngine:
     def update_records(self, serialized: list[tuple[str, str, str, str]]) -> None:
         """Rebuild caches from serialized record tuples."""
         self._records, self._a_record_cache, self._cname_domains = (
-            _build_record_caches(serialized)
+            _build_record_caches(serialized, self._blocked_response_subnets)
         )
 
     def try_fast_reply(self, data: bytes, addr: tuple[str, int]) -> bool:
@@ -247,6 +275,11 @@ class _DnsEngine:
         if cached_a is None:
             if qname in self._cname_domains:
                 return False
+            if qname in self._records:
+                reply = request.reply()
+                reply.header.rcode = RCODE.NXDOMAIN
+                self._send_reply(reply, addr)
+                return True
             if self._forward_unmatched:
                 return False
             reply = request.reply()
@@ -312,7 +345,7 @@ class _DnsEngine:
                         for rr in rrs:
                             reply.add_answer(rr)
 
-        has_local = cached_a is not None or qname in self._cname_domains
+        has_local = qname in self._records
         if not has_local and self._forward_unmatched:
             answers = await self._forward_query(qname, qtype, request_id)
             if answers:
@@ -359,12 +392,15 @@ class _DnsEngine:
         if rewritten_domain:
             return await self._forward_rewritten_query(domain, rewritten_domain, qtype, request_id)
 
-        return await self._upstream_resolve(domain, qtype, request_id)
+        return self._filter_blocked_a_records(
+            await self._upstream_resolve(domain, qtype, request_id)
+        )
 
     async def _forward_rewritten_query(
         self, original: str, rewritten: str, qtype: int, request_id: str
     ) -> list[RR]:
         upstream_answers = await self._upstream_resolve(rewritten, qtype, request_id)
+        upstream_answers = self._filter_blocked_a_records(upstream_answers)
         if not upstream_answers:
             return []
 
@@ -384,11 +420,11 @@ class _DnsEngine:
     async def _resolve_cname(self, original: str, target: str, request_id: str) -> list[RR]:
         results: list[RR] = []
 
-        if not self._flatten_cnames:
-            results.append(RR(original, QTYPE.CNAME, rdata=CNAME(target), ttl=0))
-
         if self._upstream_ip:
             upstream = await self._upstream_resolve(target, QTYPE.A, request_id)
+            upstream = self._filter_blocked_a_records(upstream)
+            if upstream and not self._flatten_cnames:
+                results.append(RR(original, QTYPE.CNAME, rdata=CNAME(target), ttl=0))
             for rr in upstream:
                 if self._flatten_cnames:
                     if rr.rtype == QTYPE.A:
@@ -397,6 +433,17 @@ class _DnsEngine:
                     results.append(rr)
 
         return results
+
+    def _filter_blocked_a_records(self, records: list[RR]) -> list[RR]:
+        if not self._blocked_response_subnets:
+            return records
+
+        return [
+            rr
+            for rr in records
+            if rr.rtype != QTYPE.A
+            or not _is_blocked_ip(str(rr.rdata), self._blocked_response_subnets)
+        ]
 
     async def _upstream_resolve(self, domain: str, qtype: int, request_id: str) -> list[RR]:
         if not self._upstream_ip:
@@ -510,6 +557,8 @@ class DnsServerPlugin(ChasquiPlugin):
         log_queries = config.get("log_queries", False)
         rewrite_rules = config.get("rewritten_domains", {})
         cache_ttl = config.get("upstream_cache_ttl", 0)
+        blocked_response_subnets = config.get("blocked_response_subnets", [])
+        _parse_blocked_response_subnets(blocked_response_subnets)
 
         log.info(
             "DNS server configuring",
@@ -519,6 +568,7 @@ class DnsServerPlugin(ChasquiPlugin):
             forward_unmatched=forward_unmatched,
             flatten_cnames=flatten_cnames,
             rewrites=list(rewrite_rules.keys()),
+            blocked_response_subnets=blocked_response_subnets,
         )
 
         if workers <= 1:
@@ -532,6 +582,7 @@ class DnsServerPlugin(ChasquiPlugin):
                 log_queries=log_queries,
                 rewrite_rules=rewrite_rules,
                 cache_ttl=cache_ttl,
+                blocked_response_subnets=blocked_response_subnets,
             )
             self._server_task = asyncio.create_task(self._start_single_server())
         else:
@@ -551,6 +602,7 @@ class DnsServerPlugin(ChasquiPlugin):
                         log_queries,
                         rewrite_rules,
                         cache_ttl,
+                        blocked_response_subnets,
                         child_conn,
                     ),
                     daemon=True,

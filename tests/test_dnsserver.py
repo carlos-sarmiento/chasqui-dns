@@ -23,6 +23,7 @@ def plugin() -> DnsServerPlugin:
         log_queries=False,
         rewrite_rules={},
         cache_ttl=0,
+        blocked_response_subnets=["10.99.0.0/16"],
     )
     return p
 
@@ -145,6 +146,86 @@ class TestQueryHandling:
         ips = {str(rr.rdata) for rr in reply.rr}
         assert ips == {"10.0.0.1", "10.0.0.2"}
 
+    async def test_local_a_records_are_not_filtered_when_no_subnets_configured(
+        self, mock_transport: MagicMock
+    ) -> None:
+        eng = _DnsEngine(
+            upstream_ip="8.8.8.8",
+            upstream_port=53,
+            forward_unmatched=True,
+            flatten_cnames=True,
+            log_queries=False,
+            rewrite_rules={},
+            cache_ttl=0,
+        )
+        eng.transport = mock_transport
+        eng.update_records([
+            ("app.example.com", RecordType.A.value, "10.99.1.10", "h/c"),
+        ])
+
+        query = _build_query("app.example.com", QTYPE.A)
+        await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rdata) == "10.99.1.10"
+
+    async def test_local_a_records_filter_configured_blocked_subnet(
+        self, mock_transport: MagicMock
+    ) -> None:
+        eng = _DnsEngine(
+            upstream_ip="8.8.8.8",
+            upstream_port=53,
+            forward_unmatched=True,
+            flatten_cnames=True,
+            log_queries=False,
+            rewrite_rules={},
+            cache_ttl=0,
+            blocked_response_subnets=["10.99.0.0/16"],
+        )
+        eng.transport = mock_transport
+        eng.update_records([
+            ("app.example.com", RecordType.A.value, "10.99.1.10", "h/c"),
+            ("app.example.com", RecordType.A.value, "192.168.1.10", "h/c"),
+        ])
+
+        query = _build_query("app.example.com", QTYPE.A)
+        await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rdata) == "192.168.1.10"
+
+    async def test_local_a_records_return_nxdomain_when_all_ips_blocked(
+        self, mock_transport: MagicMock
+    ) -> None:
+        eng = _DnsEngine(
+            upstream_ip="8.8.8.8",
+            upstream_port=53,
+            forward_unmatched=True,
+            flatten_cnames=True,
+            log_queries=False,
+            rewrite_rules={},
+            cache_ttl=0,
+            blocked_response_subnets=["10.99.0.0/16"],
+        )
+        eng.transport = mock_transport
+        eng.update_records([
+            ("app.example.com", RecordType.A.value, "10.99.1.10", "h/c"),
+        ])
+
+        query = _build_query("app.example.com", QTYPE.A)
+        await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NXDOMAIN
+        assert len(reply.rr) == 0
+
 
 class TestCnameFlattening:
     """CNAME resolution with and without flattening."""
@@ -255,6 +336,90 @@ class TestCnameFlattening:
         for rr in reply.rr:
             assert str(rr.rname) == "app.example.com."
             assert rr.rtype == QTYPE.A
+
+    async def test_flatten_cname_filters_blocked_response_subnet(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        """Blocked upstream A records are dropped before flattened CNAME responses."""
+        _engine(plugin)._flatten_cnames = True
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.internal", container_name="h/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [
+                _make_rr_a("host1.internal", "10.99.1.10"),
+                _make_rr_a("host1.internal", "192.168.1.10"),
+            ]
+
+        eng = _engine(plugin)
+        with patch.object(eng, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rname) == "app.example.com."
+        assert str(reply.rr[0].rdata) == "192.168.1.10"
+
+    async def test_flatten_cname_returns_nxdomain_when_all_ips_blocked(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        """If all resolved CNAME A records are blocked, the query returns NXDOMAIN."""
+        _engine(plugin)._flatten_cnames = True
+        await plugin.process_records([
+            DnsRecord(domain="app.example.com", record_type=RecordType.CNAME, target="host1.internal", container_name="h/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [_make_rr_a("host1.internal", "10.99.1.10")]
+
+        eng = _engine(plugin)
+        with patch.object(eng, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NXDOMAIN
+        assert len(reply.rr) == 0
+
+    async def test_blocked_response_subnets_are_configurable(
+        self, mock_transport: MagicMock
+    ) -> None:
+        """The blocked subnet list can be changed per DNS engine."""
+        eng = _DnsEngine(
+            upstream_ip="8.8.8.8",
+            upstream_port=53,
+            forward_unmatched=True,
+            flatten_cnames=True,
+            log_queries=False,
+            rewrite_rules={},
+            cache_ttl=0,
+            blocked_response_subnets=["192.168.0.0/16"],
+        )
+        eng.transport = mock_transport
+        eng.update_records([
+            ("app.example.com", RecordType.CNAME.value, "host1.internal", "h/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [
+                _make_rr_a("host1.internal", "10.99.1.10"),
+                _make_rr_a("host1.internal", "192.168.1.10"),
+            ]
+
+        with patch.object(eng, "_upstream_resolve", side_effect=mock_upstream):
+            query = _build_query("app.example.com", QTYPE.A)
+            await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply_data = mock_transport.sendto.call_args[0][0]
+        reply = _parse_reply(reply_data)
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rdata) == "10.99.1.10"
 
 
 class TestUpstreamForwarding:

@@ -6,13 +6,14 @@ If config is incomplete, the system fails to start with a clear error.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ── Server config ──────────────────────────────────────────────────
@@ -42,6 +43,14 @@ class DnsServerPluginConfig(BaseModel):
     log_queries: bool
     upstream_cache_ttl: int
     workers: int = 0  # 0 = auto (cpu_count), 1 = single-process
+    blocked_response_subnets: list[str] = Field(default_factory=list)
+
+    @field_validator("blocked_response_subnets")
+    @classmethod
+    def _validate_blocked_response_subnets(cls, v: list[str]) -> list[str]:
+        for subnet in v:
+            ipaddress.ip_network(subnet)
+        return v
 
 
 class ZoneFilePluginConfig(BaseModel):
