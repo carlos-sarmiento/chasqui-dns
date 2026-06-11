@@ -30,11 +30,13 @@
 ## How It Works
 
 **Sidecar** runs on each Docker host:
+
 - Watches the Docker socket for containers with `dns-sync.*` labels
 - Monitors config file for static DNS records
 - Reports full record set to server(s) via HTTP on every change + periodic heartbeat
 
 **Server** aggregates and serves:
+
 - Receives reports from sidecars
 - Runs plugins (DNS server, zone file writer, label dumper)
 - Serves a web dashboard showing all records and sidecar health
@@ -138,6 +140,7 @@ docker run -d \
 ## DNS Server Plugin
 
 The DNS server handles:
+
 - **A records** and **CNAME records** from the record store
 - **Upstream forwarding** for unmatched queries
 - **Domain rewriting** (e.g., `corp.example` → `lan.example`)

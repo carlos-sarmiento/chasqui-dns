@@ -1,14 +1,16 @@
 # ChasquiDNS — Specification
 
-> DNS record synchronization for Docker infrastructure.
-> Named after the Inca relay-runners who carried messages across the empire.
+> DNS record synchronization for Docker infrastructure. Named after the Inca
+> relay-runners who carried messages across the empire.
 
 ## Overview
 
 ChasquiDNS is a single Docker image that operates in one of two modes:
 
-- **Sidecar** — runs on every Docker host, watches for containers and reports DNS records to one or more ChasquiDNS servers
-- **Server** — receives records from sidecars, runs a DNS server, and serves a web UI showing all registered records
+- **Sidecar** — runs on every Docker host, watches for containers and reports
+  DNS records to one or more ChasquiDNS servers
+- **Server** — receives records from sidecars, runs a DNS server, and serves a
+  web UI showing all registered records
 
 ## Architecture
 
@@ -44,7 +46,8 @@ ChasquiDNS is a single Docker image that operates in one of two modes:
              └─────────────────────┘
 ```
 
-Multiple servers are supported — sidecars can report to N servers simultaneously.
+Multiple servers are supported — sidecars can report to N servers
+simultaneously.
 
 ## Modes
 
@@ -54,8 +57,10 @@ Multiple servers are supported — sidecars can report to N servers simultaneous
 
 **Record Sources:**
 
-1. **Docker socket** — watches container events in real-time (start/stop/die), no polling. On startup, does a full container list to seed initial state.
-2. **Config file** — static/additional DNS records defined in YAML config. Hot-reloaded on file change (via inotify/watchdog).
+1. **Docker socket** — watches container events in real-time (start/stop/die),
+   no polling. On startup, does a full container list to seed initial state.
+2. **Config file** — static/additional DNS records defined in YAML config.
+   Hot-reloaded on file change (via inotify/watchdog).
 
 **Reporting:**
 
@@ -66,7 +71,8 @@ Multiple servers are supported — sidecars can report to N servers simultaneous
 **Docker Label Convention (unchanged from V1):**
 
 - `dns-sync.enable=true` — opt-in for DNS registration
-- `dns-sync.domains=foo.example.com,bar.example.com` — comma-separated domain list
+- `dns-sync.domains=foo.example.com,bar.example.com` — comma-separated domain
+  list
 - `dns-sync.service_name=myservice` — optional service name override
 - `dns-sync.description=My Service` — optional description
 - `dns-sync.dns.register=true/false` — plugin-specific registration toggle
@@ -86,15 +92,19 @@ Label prefix: `dns-sync.` (matches V1 exactly).
 
 **Components:**
 
-1. **Sidecar Listener** — accepts connections from sidecars, maintains per-host record sets
-2. **Record Store** — in-memory aggregation of all records across all sidecars, with host-level staleness detection
+1. **Sidecar Listener** — accepts connections from sidecars, maintains per-host
+   record sets
+2. **Record Store** — in-memory aggregation of all records across all sidecars,
+   with host-level staleness detection
 3. **Plugin System** — processes the aggregated record set
 4. **Web UI** — displays all registered records with their source host
 
 **Staleness:**
 
-- If a sidecar hasn't reported in `stale_after` seconds (default: 90s, 3× heartbeat), its records are marked stale but kept
-- If a sidecar hasn't reported in `remove_after` seconds (default: 300s), its records are removed
+- If a sidecar hasn't reported in `stale_after` seconds (default: 90s, 3×
+  heartbeat), its records are marked stale but kept
+- If a sidecar hasn't reported in `remove_after` seconds (default: 300s), its
+  records are removed
 - Web UI shows stale/healthy status per sidecar
 
 ## Sidecar ↔ Server Protocol
@@ -131,7 +141,8 @@ HTTP/REST with JSON payloads. Simple, debuggable, no exotic dependencies.
 }
 ```
 
-**`GET /api/v1/records`** — Returns all aggregated records (used by Web UI and cross-server queries)
+**`GET /api/v1/records`** — Returns all aggregated records (used by Web UI and
+cross-server queries)
 
 **`GET /api/v1/hosts`** — Returns registered sidecar hosts with status
 
@@ -139,11 +150,13 @@ HTTP/REST with JSON payloads. Simple, debuggable, no exotic dependencies.
 
 ### Authentication
 
-Shared secret (API key) passed as `Authorization: Bearer <token>` header. Configured in both sidecar and server config.
+Shared secret (API key) passed as `Authorization: Bearer <token>` header.
+Configured in both sidecar and server config.
 
 ## Plugin System
 
-Plugins receive the full aggregated record set on every change. Same concept as V1 but cleaner.
+Plugins receive the full aggregated record set on every change. Same concept as
+V1 but cleaner.
 
 ### Plugin Interface
 
@@ -208,7 +221,8 @@ Lightweight web UI served by the server process (same port or separate config).
 - Auto-refresh (WebSocket or polling)
 - Search/filter by domain name
 
-**Tech:** Simple HTML + vanilla JS, served by the same async web framework (aiohttp/FastAPI). No build step, no npm.
+**Tech:** Simple HTML + vanilla JS, served by the same async web framework
+(aiohttp/FastAPI). No build step, no npm.
 
 ## Configuration
 
@@ -297,7 +311,8 @@ open_observe:
 
 ## Config Validation
 
-Both modes validate config on startup and fail fast with clear error messages. Same philosophy as V1's `ThrowIfConfigIsInvalid`.
+Both modes validate config on startup and fail fast with clear error messages.
+Same philosophy as V1's `ThrowIfConfigIsInvalid`.
 
 ## Docker Image
 
@@ -373,6 +388,7 @@ chasquidns/
 
 1. Deploy ChasquiDNS servers alongside existing dns-sync
 2. Deploy sidecars on all hosts — they'll report to the new servers
-3. Cut DNS resolution over to ChasquiDNS servers (update upstream pointer / firewall rules)
+3. Cut DNS resolution over to ChasquiDNS servers (update upstream pointer /
+   firewall rules)
 4. Decommission old dns-sync containers
 5. No container label changes required — `dns-sync.*` labels work as-is
