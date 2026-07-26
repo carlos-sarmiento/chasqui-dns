@@ -227,6 +227,142 @@ class TestQueryHandling:
         assert len(reply.rr) == 0
 
 
+class TestWildcardMatching:
+    """Wildcard records are fallback matches ordered by domain specificity."""
+
+    @pytest.fixture
+    def mock_transport(self, plugin: DnsServerPlugin) -> MagicMock:
+        transport = MagicMock()
+        _engine(plugin).transport = transport
+        return transport
+
+    async def test_wildcard_a_matches_nested_subdomain_on_fast_path(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        await plugin.process_records([
+            DnsRecord(
+                domain="*.example.com",
+                record_type=RecordType.A,
+                target="10.0.0.1",
+                container_name="h/c",
+            ),
+        ])
+
+        handled = _engine(plugin).try_fast_reply(
+            _build_query("deep.api.example.com"), ("127.0.0.1", 12345)
+        )
+
+        assert handled is True
+        reply = _parse_reply(mock_transport.sendto.call_args[0][0])
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rname) == "deep.api.example.com."
+        assert str(reply.rr[0].rdata) == "10.0.0.1"
+
+    async def test_exact_record_takes_precedence_over_wildcard(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        await plugin.process_records([
+            DnsRecord(
+                domain="*.example.com",
+                record_type=RecordType.A,
+                target="10.0.0.1",
+                container_name="h/wildcard",
+            ),
+            DnsRecord(
+                domain="api.example.com",
+                record_type=RecordType.A,
+                target="10.0.0.2",
+                container_name="h/exact",
+            ),
+        ])
+
+        handled = _engine(plugin).try_fast_reply(
+            _build_query("api.example.com"), ("127.0.0.1", 12345)
+        )
+
+        assert handled is True
+        reply = _parse_reply(mock_transport.sendto.call_args[0][0])
+        assert [str(rr.rdata) for rr in reply.rr] == ["10.0.0.2"]
+
+    async def test_more_specific_wildcard_takes_precedence(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        await plugin.process_records([
+            DnsRecord(
+                domain="*.example.com",
+                record_type=RecordType.A,
+                target="10.0.0.1",
+                container_name="h/broad",
+            ),
+            DnsRecord(
+                domain="*.dev.example.com",
+                record_type=RecordType.A,
+                target="10.0.0.2",
+                container_name="h/specific",
+            ),
+        ])
+
+        handled = _engine(plugin).try_fast_reply(
+            _build_query("deep.api.dev.example.com"),
+            ("127.0.0.1", 12345),
+        )
+
+        assert handled is True
+        reply = _parse_reply(mock_transport.sendto.call_args[0][0])
+        assert [str(rr.rdata) for rr in reply.rr] == ["10.0.0.2"]
+
+    async def test_wildcard_does_not_match_base_domain(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        eng = _engine(plugin)
+        eng._forward_unmatched = False
+        await plugin.process_records([
+            DnsRecord(
+                domain="*.example.com",
+                record_type=RecordType.A,
+                target="10.0.0.1",
+                container_name="h/c",
+            ),
+        ])
+
+        handled = eng.try_fast_reply(
+            _build_query("example.com"), ("127.0.0.1", 12345)
+        )
+
+        assert handled is True
+        reply = _parse_reply(mock_transport.sendto.call_args[0][0])
+        assert reply.header.rcode == RCODE.NXDOMAIN
+        assert len(reply.rr) == 0
+
+    async def test_wildcard_cname_uses_original_query_name(
+        self, plugin: DnsServerPlugin, mock_transport: MagicMock
+    ) -> None:
+        await plugin.process_records([
+            DnsRecord(
+                domain="*.example.com",
+                record_type=RecordType.CNAME,
+                target="host1.internal",
+                container_name="h/c",
+            ),
+        ])
+        eng = _engine(plugin)
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [_make_rr_a(domain, "192.168.1.10")]
+
+        query = _build_query("api.example.com")
+        assert eng.try_fast_reply(query, ("127.0.0.1", 12345)) is False
+        with patch.object(eng, "_upstream_resolve", side_effect=mock_upstream):
+            await eng.handle_query(query, ("127.0.0.1", 12345))
+
+        reply = _parse_reply(mock_transport.sendto.call_args[0][0])
+        assert reply.header.rcode == RCODE.NOERROR
+        assert len(reply.rr) == 1
+        assert str(reply.rr[0].rname) == "api.example.com."
+        assert str(reply.rr[0].rdata) == "192.168.1.10"
+
+
 class TestCnameFlattening:
     """CNAME resolution with and without flattening."""
 

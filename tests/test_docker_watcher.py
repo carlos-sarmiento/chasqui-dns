@@ -115,6 +115,17 @@ class TestParseContainer:
         domains = [r.domain for r in records]
         assert domains == ["a.example.com", "b.example.com", "c.example.com"]
 
+    def test_wildcard_domain_is_preserved(self, watcher: DockerWatcher) -> None:
+        c = _make_container(labels={
+            "dns-sync.enable": "true",
+            "dns-sync.domains": "*.example.com",
+        })
+
+        records = watcher._parse_container(c)
+
+        assert len(records) == 1
+        assert records[0].domain == "*.example.com"
+
     def test_no_domains_produces_no_records(self, watcher: DockerWatcher) -> None:
         c = _make_container(labels={"dns-sync.enable": "true"})
         records = watcher._parse_container(c)

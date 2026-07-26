@@ -4,6 +4,7 @@ Supports SO_REUSEPORT multi-process mode for high throughput.
 
 Carries forward V1 behavior:
 - A/CNAME record resolution from the record store
+- Exact and longest-suffix wildcard domain matching
 - Upstream forwarding for unmatched queries
 - Domain rewriting rules (e.g. corp.example → lan.example)
 - CNAME flattening (resolve to A records via upstream)
@@ -253,6 +254,41 @@ class _DnsEngine:
             _build_record_caches(serialized, self._blocked_response_subnets)
         )
 
+    def _find_matching_domain(self, qname: str) -> str | None:
+        """Return the most specific local domain matching a query name."""
+        if qname in self._records:
+            return qname
+
+        labels = qname.split(".")
+        for index in range(1, len(labels)):
+            wildcard_domain = "*." + ".".join(labels[index:])
+            if wildcard_domain in self._records:
+                return wildcard_domain
+
+        return None
+
+    def _get_cached_a_records(
+        self, qname: str, matched_domain: str | None
+    ) -> list[RR] | None:
+        """Return cached A records, synthesizing wildcard owners for the query."""
+        if matched_domain is None:
+            return None
+
+        cached_a = self._a_record_cache.get(matched_domain)
+        if cached_a is None or matched_domain == qname:
+            return cached_a
+
+        return [
+            RR(
+                qname,
+                QTYPE.A,
+                rclass=rr.rclass,
+                rdata=A(str(rr.rdata)),
+                ttl=rr.ttl,
+            )
+            for rr in cached_a
+        ]
+
     def try_fast_reply(self, data: bytes, addr: tuple[str, int]) -> bool:
         """Synchronous fast path for A queries hitting the local cache."""
         try:
@@ -270,12 +306,13 @@ class _DnsEngine:
             return False
 
         qname = str(q.qname).rstrip(".")
-        cached_a = self._a_record_cache.get(qname)
+        matched_domain = self._find_matching_domain(qname)
+        cached_a = self._get_cached_a_records(qname, matched_domain)
 
         if cached_a is None:
-            if qname in self._cname_domains:
+            if matched_domain in self._cname_domains:
                 return False
-            if qname in self._records:
+            if matched_domain is not None:
                 reply = request.reply()
                 reply.header.rcode = RCODE.NXDOMAIN
                 self._send_reply(reply, addr)
@@ -331,13 +368,14 @@ class _DnsEngine:
             self._send_reply(reply, addr)
             return
 
-        cached_a = self._a_record_cache.get(qname)
+        matched_domain = self._find_matching_domain(qname)
+        cached_a = self._get_cached_a_records(qname, matched_domain)
         if cached_a is not None:
             for rr in cached_a:
                 reply.add_answer(rr)
 
-        if qname in self._cname_domains:
-            records = self._records.get(qname)
+        if matched_domain in self._cname_domains:
+            records = self._records.get(matched_domain)
             if records:
                 for rec_type, target, _ in records:
                     if rec_type == RecordType.CNAME:
@@ -345,7 +383,7 @@ class _DnsEngine:
                         for rr in rrs:
                             reply.add_answer(rr)
 
-        has_local = qname in self._records
+        has_local = matched_domain is not None
         if not has_local and self._forward_unmatched:
             answers = await self._forward_query(qname, qtype, request_id)
             if answers:

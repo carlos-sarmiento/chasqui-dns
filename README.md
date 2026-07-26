@@ -5,7 +5,7 @@
 
 ## Architecture
 
-```
+```text
 ┌─────────────┐  ┌─────────────┐  ┌─────────────┐
 │    HostA    │  │    HostB    │  │    HostC    │
 │  (sidecar)  │  │  (sidecar)  │  │  (sidecar)  │
@@ -58,7 +58,53 @@ labels:
 
 Only **running** containers with `dns-sync.enable=true` are registered.
 
+### Wildcard Domains
+
+Use `*` as the complete leftmost label to register a wildcard domain:
+
+```yaml
+labels:
+  dns-sync.enable: "true"
+  dns-sync.domains: "*.example.com"
+```
+
+`*.example.com` matches any name with one or more labels before
+`example.com`, including `api.example.com` and `deep.api.example.com`. It does
+not match the base name `example.com`. Partial or non-leading wildcards such as
+`api*.example.com` and `api.*.example.com` are not interpreted as wildcards.
+
+ChasquiDNS applies local records in this order:
+
+1. Look for an exact query-name match.
+2. Look for wildcard matches from the longest suffix to the shortest suffix.
+3. If no local match exists, forward upstream when `forward_unmatched` is
+   enabled; otherwise return `NXDOMAIN`.
+
+Once a local domain is selected, its records are used alone. Records from a
+broader wildcard are not combined with a more specific match.
+
+Given these records:
+
+| Domain              | Target       |
+| ------------------- | ------------ |
+| `app.example.com`   | exact        |
+| `*.dev.example.com` | dev wildcard |
+| `*.example.com`     | broad        |
+
+the matching results are:
+
+| Query                      | Selected domain       | Reason                         |
+| -------------------------- | --------------------- | ------------------------------ |
+| `app.example.com`          | `app.example.com`     | Exact match wins               |
+| `api.dev.example.com`      | `*.dev.example.com`   | Most specific wildcard wins    |
+| `deep.api.dev.example.com` | `*.dev.example.com`   | Wildcards match nested names   |
+| `www.example.com`          | `*.example.com`       | Broad wildcard fallback        |
+| `example.com`              | No local match        | Wildcard does not match apex   |
+| `other.net`                | No local match        | No exact or wildcard candidate |
+
 ## Configuration
+
+ChasquiDNS uses separate server and sidecar configuration files.
 
 ### Server (`config.yml`)
 
@@ -116,6 +162,8 @@ static_records:
 
 ## Deployment
 
+The examples below run each ChasquiDNS role as a container.
+
 ### Docker
 
 ```bash
@@ -142,6 +190,7 @@ docker run -d \
 The DNS server handles:
 
 - **A records** and **CNAME records** from the record store
+- **Wildcard records** with exact-name and longest-suffix precedence
 - **Upstream forwarding** for unmatched queries
 - **Domain rewriting** (e.g., `corp.example` → `lan.example`)
 - **CNAME flattening** — resolves CNAMEs to A records via upstream
