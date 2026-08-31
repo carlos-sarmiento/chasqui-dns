@@ -172,8 +172,8 @@ def create_app(config: ServerConfig) -> FastAPI:
     @app.get("/api/v1/records")
     async def get_records() -> list[dict[str, Any]]:
         store = _get_store()
-        records = await store.get_all_records()
-        return [r.model_dump() for r in records]
+        records = await store.get_records_with_expiry()
+        return [r.model_dump() | {"expires_at": expires_at} for r, expires_at in records]
 
     @app.get("/api/v1/hosts")
     async def get_hosts() -> list[dict[str, Any]]:

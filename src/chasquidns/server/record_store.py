@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Callable, Coroutine
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..models import DnsRecord, HostReport, HostStatus, RecordType
@@ -58,15 +58,21 @@ class RecordStore:
 
     async def get_all_records(self) -> list[DnsRecord]:
         """Return all records from non-removed hosts, tagged with host_id."""
+        records_with_expiry = await self.get_records_with_expiry()
+        return [record for record, _ in records_with_expiry]
+
+    async def get_records_with_expiry(self) -> list[tuple[DnsRecord, datetime]]:
+        """Return records paired with the time their source host expires."""
         await self._prune()
         async with self._lock:
-            records: list[DnsRecord] = []
-            for host_id, (_, _, _, host_records) in self._hosts.items():
+            records: list[tuple[DnsRecord, datetime]] = []
+            for host_id, (_, last_seen_wall, _, host_records) in self._hosts.items():
+                expires_at = last_seen_wall + timedelta(seconds=self._remove_after)
                 for r in host_records:
                     # Tag record with host_id so plugins can group by host
                     if not r.host_id:
                         r = r.model_copy(update={"host_id": host_id})
-                    records.append(r)
+                    records.append((r, expires_at))
             return records
 
     async def get_hosts(self) -> list[HostStatus]:

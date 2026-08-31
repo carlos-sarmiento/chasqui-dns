@@ -29,6 +29,10 @@ td{padding:8px 14px;border-top:1px solid var(--border);font-size:13px;font-famil
 tr:hover td{background:rgba(108,123,255,0.04)}
 .source-docker{color:var(--accent)}
 .source-config{color:var(--yellow)}
+.expiry{display:inline-flex;align-items:center;min-width:6.5em;padding:2px 8px;border:1px solid rgba(61,214,140,0.25);border-radius:999px;background:rgba(61,214,140,0.08);color:var(--green);font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.expiry::before{content:'';width:5px;height:5px;margin-right:7px;border-radius:50%;background:currentColor;box-shadow:0 0 8px currentColor}
+.expiry.urgent{border-color:rgba(245,197,66,0.3);background:rgba(245,197,66,0.08);color:var(--yellow)}
+.expiry.expired{border-color:rgba(245,66,90,0.3);background:rgba(245,66,90,0.08);color:var(--red)}
 .host-group{margin-bottom:8px}
 .host-group summary{cursor:pointer;font-weight:600;font-size:14px;padding:8px 0;color:var(--accent)}
 .empty{text-align:center;padding:40px;color:var(--text-dim)}
@@ -87,19 +91,43 @@ function render(){
   let html='';
   for(const[group,records] of Object.entries(groups).sort(([a],[b])=>a.localeCompare(b))){
     const sorted=[...records].sort((a,b)=>a.domain.localeCompare(b.domain));
-    html+=`<details class="host-group" open><summary>${esc(group)} (${sorted.length})</summary><table><thead><tr><th>Domain</th><th>Type</th><th>Target</th><th>Source</th><th>Container</th><th>Description</th></tr></thead><tbody>`;
+    html+=`<details class="host-group" open><summary>${esc(group)} (${sorted.length})</summary><table><thead><tr><th>Domain</th><th>Type</th><th>Target</th><th>Source</th><th>Expires in</th><th>Container</th><th>Description</th></tr></thead><tbody>`;
     for(const r of sorted){
-      html+=`<tr><td>${esc(r.domain)}</td><td>${esc(r.record_type)}</td><td>${esc(r.target)}</td><td class="source-${r.source}">${esc(r.source)}</td><td>${esc(r.container_name)}</td><td>${esc(r.description)}</td></tr>`;
+      html+=`<tr><td>${esc(r.domain)}</td><td>${esc(r.record_type)}</td><td>${esc(r.target)}</td><td class="source-${r.source}">${esc(r.source)}</td><td><time class="expiry" datetime="${esc(r.expires_at)}" data-expires-at="${esc(r.expires_at)}"></time></td><td>${esc(r.container_name)}</td><td>${esc(r.description)}</td></tr>`;
     }
     html+=`</tbody></table></details>`;
   }
   rc.innerHTML=html;
+  updateExpiryCountdowns();
+}
+
+function formatTimeRemaining(seconds){
+  if(!Number.isFinite(seconds))return'Unknown';
+  if(seconds<=0)return'Expired';
+  const days=Math.floor(seconds/86400);
+  const hours=Math.floor((seconds%86400)/3600);
+  const minutes=Math.floor((seconds%3600)/60);
+  if(days)return`${days}d ${hours}h`;
+  if(hours)return`${hours}h ${minutes}m`;
+  if(minutes)return`${minutes}m ${seconds%60}s`;
+  return`${seconds}s`;
+}
+
+function updateExpiryCountdowns(){
+  document.querySelectorAll('[data-expires-at]').forEach(el=>{
+    const expiresAt=new Date(el.dataset.expiresAt);
+    const seconds=Math.ceil((expiresAt.getTime()-Date.now())/1000);
+    el.textContent=formatTimeRemaining(seconds);
+    el.title=Number.isFinite(seconds)?`Expires ${expiresAt.toLocaleString()}`:'Expiration unavailable';
+    el.classList.toggle('urgent',Number.isFinite(seconds)&&seconds>0&&seconds<=60);
+    el.classList.toggle('expired',Number.isFinite(seconds)&&seconds<=0);
+  });
 }
 
 function esc(s){if(!s)return'';const d=document.createElement('div');d.textContent=s;return d.innerHTML;}
 
 document.getElementById('search').addEventListener('input',render);
-fetchData();setInterval(fetchData,API_POLL);
+fetchData();setInterval(fetchData,API_POLL);setInterval(updateExpiryCountdowns,1000);
 </script>
 </body>
 </html>

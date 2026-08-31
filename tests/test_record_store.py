@@ -109,6 +109,17 @@ class TestRecordStore:
         assert len(hosts) == 1
         assert before <= hosts[0].last_seen <= after
 
+    async def test_get_records_with_expiry_uses_host_removal_deadline(self, store: RecordStore) -> None:
+        report = HostReport(host_id="h1", records=[DnsRecord(domain="a.com", record_type=RecordType.A, target="1.1.1.1")])
+        before = datetime.now(timezone.utc)
+        await store.update(report)
+        records = await store.get_records_with_expiry()
+
+        assert len(records) == 1
+        record, expires_at = records[0]
+        assert record.domain == "a.com"
+        assert before.timestamp() + 10 <= expires_at.timestamp() <= datetime.now(timezone.utc).timestamp() + 10
+
     async def test_no_on_change_when_none(self) -> None:
         store = RecordStore(stale_after=5, remove_after=10, on_change=None)
         report = HostReport(host_id="h1", records=[DnsRecord(domain="a.com", record_type=RecordType.A, target="1.1.1.1")])
