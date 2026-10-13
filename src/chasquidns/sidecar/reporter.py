@@ -34,8 +34,15 @@ class Reporter:
             headers = {"Authorization": f"Bearer {server.api_key}"}
             try:
                 resp = await self._client.post(url, json=payload, headers=headers)
-                if resp.status_code == 200:
+                if _accepted(resp):
                     log.debug("report sent", server=server.url, records=len(records))
+                elif resp.status_code == 200:
+                    log.warning(
+                        "report rejected",
+                        server=server.url,
+                        reason="200 response is not a ChasquiDNS acknowledgement",
+                        body=resp.text[:200],
+                    )
                 else:
                     log.warning(
                         "report failed",
@@ -58,3 +65,18 @@ class Reporter:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+def _accepted(resp: httpx.Response) -> bool:
+    """Whether a ChasquiDNS server, not just any HTTP 200, accepted the report.
+
+    A proxy or catch-all site answering for the server's hostname can return an
+    empty 200, which would otherwise look like a delivered report.
+    """
+    if resp.status_code != 200:
+        return False
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("status") == "ok"
