@@ -14,7 +14,7 @@ ChasquiDNS is a single Docker image that operates in one of two modes:
 
 ## Architecture
 
-```
+```text
 ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
 │  Host A      │  │  Host B      │  │  Host C      │
 │  (sidecar)   │  │  (sidecar)   │  │  (sidecar)   │
@@ -67,6 +67,11 @@ simultaneously.
 - Pushes full record set to all configured servers on every change
 - Periodic full sync as a heartbeat (configurable interval, default 30s)
 - Includes host identity metadata (hostname, IP) with each report
+- Exits with status 1 when no server has acknowledged a report for
+  `report_ack_timeout` seconds (default 120s, below the server's
+  `remove_after`), so the container restart policy restarts it. A restart
+  rebuilds the container's networking, which recovers a sidecar that started
+  before the host resolver was configured and fell back to public DNS
 
 **Docker Label Convention (unchanged from V1):**
 
@@ -289,6 +294,7 @@ servers:
     api_key: "shared-secret-here"
 
 heartbeat_interval: 30  # seconds between full syncs
+report_ack_timeout: 120  # seconds without an acknowledged report before exiting
 
 # Additional static records (not from Docker)
 static_records:
@@ -328,7 +334,7 @@ Mode is determined by `config.yml` (or `CHASQUI_MODE=server|sidecar` env var).
 
 ## Project Structure
 
-```
+```text
 chasquidns/
 ├── pyproject.toml
 ├── Dockerfile

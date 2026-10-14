@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 
 from ..config import SidecarConfig, StaticRecord
 from ..log import get_logger
@@ -13,6 +14,10 @@ from .docker_watcher import DockerWatcher
 from .reporter import Reporter
 
 log = get_logger("sidecar.runner")
+
+
+class ReportsUnacknowledged(RuntimeError):
+    """No server has acknowledged a report within report_ack_timeout."""
 
 
 class SidecarRunner:
@@ -32,6 +37,7 @@ class SidecarRunner:
         )
         self._change_event = asyncio.Event()
         self._stop_event = asyncio.Event()
+        self._last_ack = time.monotonic()
 
     def _load_static_records(self) -> list[DnsRecord]:
         records: list[DnsRecord] = []
@@ -190,14 +196,27 @@ class SidecarRunner:
 
             records = self._all_records()
             log.debug("sending report", total=len(records), docker=len(self._docker_records), static=len(self._static_records))
-            await self._reporter.send_report(records)
+            if await self._reporter.send_report(records):
+                self._last_ack = time.monotonic()
+                continue
+
+            # When every server rejects or is unreachable, the cause is often
+            # this container's networking, e.g. Docker falling back to public
+            # DNS because it started before the host resolver was configured.
+            # Exiting lets the restart policy start it again with fresh DNS.
+            unacknowledged = time.monotonic() - self._last_ack
+            if unacknowledged >= self._config.report_ack_timeout:
+                raise ReportsUnacknowledged(
+                    f"no server acknowledged a report for {unacknowledged:.0f}s"
+                )
 
     def stop(self) -> None:
         """Request graceful shutdown."""
         self._stop_event.set()
         self._docker_watcher.close()
 
-    async def run(self) -> None:
+    async def run(self) -> int:
+        """Run until stopped; return the process exit code."""
         log.info("sidecar starting", host_id=self._config.host_id)
 
         tasks = [
@@ -217,6 +236,7 @@ class SidecarRunner:
         stop_task = asyncio.create_task(self._stop_event.wait())
         all_tasks = tasks + [stop_task]
         done, _ = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_COMPLETED)
+        exit_code = 0 if stop_task in done else 1
 
         for t in done:
             if t is not stop_task and t.exception() is not None:
@@ -236,3 +256,5 @@ class SidecarRunner:
             await asyncio.wait_for(self._reporter.close(), timeout=2)
         except (asyncio.TimeoutError, Exception):
             pass
+        stop_task.cancel()
+        return exit_code

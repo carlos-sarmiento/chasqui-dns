@@ -202,6 +202,21 @@ class TestSidecarConfig:
         assert len(cfg.static_records) == 1
         assert cfg.static_records_dir == "/config/records.d/"
 
+    def test_report_ack_timeout_default(self, sidecar_config: SidecarConfig) -> None:
+        assert sidecar_config.report_ack_timeout == 120
+
+    def test_report_ack_timeout_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="report_ack_timeout must be positive"):
+            SidecarConfig(
+                mode="sidecar",
+                log_level="info",
+                host_id="h",
+                docker=DockerConfig(socket="unix:///var/run/docker.sock", label_prefix="dns-sync."),
+                servers=[ServerTarget(url="http://s:8080", api_key="k")],
+                heartbeat_interval=30,
+                report_ack_timeout=0,
+            )
+
 
 class TestLoadConfig:
     def test_load_server_config_from_file(self, tmp_path) -> None:

@@ -119,6 +119,10 @@ class SidecarConfig(BaseModel):
     docker: DockerConfig
     servers: list[ServerTarget]
     heartbeat_interval: int
+    # Seconds without any server acknowledging a report before the sidecar
+    # exits with a failure, so its supervisor restarts it with fresh
+    # networking. Keep it below the servers' remove_after.
+    report_ack_timeout: int = 120
     static_records: list[StaticRecord] | None = None
     static_records_dir: str | None = None
 
@@ -127,6 +131,13 @@ class SidecarConfig(BaseModel):
     def _require_servers(cls, v: list[ServerTarget]) -> list[ServerTarget]:
         if not v:
             raise ValueError("At least one server must be configured")
+        return v
+
+    @field_validator("report_ack_timeout")
+    @classmethod
+    def _positive_ack_timeout(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("report_ack_timeout must be positive")
         return v
 
 

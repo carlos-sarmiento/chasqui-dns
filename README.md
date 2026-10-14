@@ -34,6 +34,9 @@
 - Watches the Docker socket for containers with `dns-sync.*` labels
 - Monitors config file for static DNS records
 - Reports full record set to server(s) via HTTP on every change + periodic heartbeat
+- Exits with status 1 when no server acknowledges a report for
+  `report_ack_timeout` seconds, so its restart policy restarts it with fresh
+  networking
 
 **Server** aggregates and serves:
 
@@ -152,6 +155,7 @@ servers:
     api_key: "shared-secret"
 
 heartbeat_interval: 30
+report_ack_timeout: 120
 
 static_records:
   - domain: nas.example.com

@@ -134,3 +134,21 @@ class TestReporter:
         assert events["http://server1:8080"]["event"] == "report rejected"
         assert events["http://server1:8080"]["log_level"] == "warning"
         assert events["http://server2:9090"]["event"] == "report sent"
+
+    @respx.mock
+    async def test_returns_true_when_any_server_acknowledges(
+        self, reporter: Reporter, sample_records: list[DnsRecord]
+    ) -> None:
+        respx.post("http://server1:8080/api/v1/report").mock(side_effect=httpx.ConnectError("refused"))
+        respx.post("http://server2:9090/api/v1/report").mock(return_value=ACK)
+
+        assert await reporter.send_report(sample_records) is True
+
+    @respx.mock
+    async def test_returns_false_when_no_server_acknowledges(
+        self, reporter: Reporter, sample_records: list[DnsRecord]
+    ) -> None:
+        respx.post("http://server1:8080/api/v1/report").mock(side_effect=httpx.RemoteProtocolError("disconnected"))
+        respx.post("http://server2:9090/api/v1/report").mock(return_value=httpx.Response(200))
+
+        assert await reporter.send_report(sample_records) is False

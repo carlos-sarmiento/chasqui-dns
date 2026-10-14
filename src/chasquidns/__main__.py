@@ -22,6 +22,7 @@ async def run_server(config: ServerConfig) -> None:
 
 
 async def async_main(config: ServerConfig | SidecarConfig) -> None:
+    exit_code = 0
     if isinstance(config, ServerConfig):
         # Uvicorn handles its own signal handling — run directly
         await run_server(config)
@@ -40,12 +41,19 @@ async def async_main(config: ServerConfig | SidecarConfig) -> None:
 
         runner = SidecarRunner(config)
         runner_task = asyncio.create_task(runner.run())
-        await stop_event.wait()
-        runner.stop()
-        await asyncio.wait({runner_task}, timeout=5)
+        stop_task = asyncio.create_task(stop_event.wait())
+        await asyncio.wait({runner_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+        if runner_task.done():
+            # The runner stopped on its own after a failure; exit non-zero so
+            # the container restart policy brings the sidecar back.
+            exit_code = runner_task.result()
+        else:
+            runner.stop()
+            await asyncio.wait({runner_task}, timeout=5)
+        stop_task.cancel()
 
-    get_logger("main").info("shutting down")
-    os._exit(0)
+    get_logger("main").info("shutting down", exit_code=exit_code)
+    os._exit(exit_code)
 
 
 def main() -> None:

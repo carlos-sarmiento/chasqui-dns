@@ -19,8 +19,11 @@ class Reporter:
         self._config = config
         self._client = httpx.AsyncClient(timeout=15)
 
-    async def send_report(self, records: list[DnsRecord]) -> None:
-        """Send full record set to all configured servers."""
+    async def send_report(self, records: list[DnsRecord]) -> bool:
+        """Send full record set to all configured servers.
+
+        Returns whether at least one server acknowledged the report.
+        """
         report = HostReport(
             host_id=self._config.host_id,
             host_ip=self._get_ip(),
@@ -28,6 +31,7 @@ class Reporter:
             records=records,
         )
         payload = report.model_dump(mode="json")
+        acknowledged = False
 
         for server in self._config.servers:
             url = f"{server.url.rstrip('/')}/api/v1/report"
@@ -35,6 +39,7 @@ class Reporter:
             try:
                 resp = await self._client.post(url, json=payload, headers=headers)
                 if _accepted(resp):
+                    acknowledged = True
                     log.debug("report sent", server=server.url, records=len(records))
                 elif resp.status_code == 200:
                     log.warning(
@@ -52,6 +57,7 @@ class Reporter:
                     )
             except Exception as e:
                 log.error("report error", server=server.url, error=str(e))
+        return acknowledged
 
     def _get_ip(self) -> str:
         try:
