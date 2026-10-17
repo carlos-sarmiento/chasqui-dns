@@ -883,3 +883,30 @@ class TestRecordTtl:
         with patch.object(DnsServerPlugin, "_start_single_server", new=AsyncMock()):
             await plugin.configure({"workers": 1, "upstream_server_ip": "8.8.8.8", "record_ttl": 300})
         assert _engine(plugin)._record_ttl == 300
+
+
+class TestWorkerShutdown:
+    """Worker processes exit cleanly when the parent shuts them down."""
+
+    def _start_worker(self):
+        import multiprocessing
+
+        from chasquidns.plugins.dnsserver import _dns_worker
+
+        parent_conn, child_conn = multiprocessing.Pipe()
+        proc = multiprocessing.Process(
+            target=_dns_worker,
+            args=(0, 0, "", 53, False, True, False, {}, 0, [], None, child_conn),
+            daemon=True,
+        )
+        proc.start()
+        child_conn.close()
+        # A record update round-trips only once the worker's loop is running.
+        parent_conn.send([("app.example.com", RecordType.A.value, "10.0.0.1", "h/c")])
+        return proc, parent_conn
+
+    def test_stop_message_exits_cleanly(self) -> None:
+        proc, conn = self._start_worker()
+        conn.send(None)
+        proc.join(timeout=10)
+        assert proc.exitcode == 0

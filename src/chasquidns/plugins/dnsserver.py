@@ -192,30 +192,32 @@ def _dns_worker(
                 if not engine.try_fast_reply(data, addr):
                     asyncio.ensure_future(engine.handle_query(data, addr))
 
-        await loop.create_datagram_endpoint(
+        transport, _ = await loop.create_datagram_endpoint(
             _Protocol, sock=sock,
         )
 
-        # Watch pipe for record updates
-        pipe_reader = asyncio.StreamReader()
+        # Watch pipe for record updates. A None message or a closed pipe
+        # means the parent is shutting down; finishing _run (rather than
+        # stopping the loop under it) lets asyncio.run return cleanly.
         pipe_fd = pipe.fileno()
+        stopped = asyncio.Event()
 
         def _on_pipe_readable() -> None:
             try:
                 if pipe.poll(0):
                     msg = pipe.recv()
                     if msg is None:
-                        # Shutdown signal
-                        loop.stop()
+                        stopped.set()
                         return
                     engine.update_records(msg)
             except (EOFError, OSError):
-                loop.stop()
+                stopped.set()
 
         loop.add_reader(pipe_fd, _on_pipe_readable)
 
-        # Block forever
-        await asyncio.Event().wait()
+        await stopped.wait()
+        loop.remove_reader(pipe_fd)
+        transport.close()
 
     asyncio.run(_run())
 
