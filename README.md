@@ -201,6 +201,12 @@ The DNS server handles:
 - **AAAA queries** → empty NOERROR (no IPv6)
 - **HTTPS queries** → empty NOERROR
 
+Answers for registered names use `record_ttl` (seconds) when it is set. Without
+it, registered A records get 60 seconds and flattened CNAMEs inherit the TTL of
+the target's upstream A record, which can be long (an hour is common) and keeps
+clients on a removed host until their caches expire. Forwarded and rewritten
+queries for unregistered names always keep the upstream TTL.
+
 ## Migration from dns-sync V1
 
 No container label changes required — `dns-sync.*` labels work as-is.

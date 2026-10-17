@@ -812,3 +812,74 @@ class TestEdgeCases:
         query = _build_query("a.com", QTYPE.A)
         # Should not raise even with no transport
         await _engine(plugin).handle_query(query, ("127.0.0.1", 12345))
+
+
+class TestRecordTtl:
+    """record_ttl sets the TTL handed out for registered names."""
+
+    def _engine(self, transport: MagicMock, record_ttl: int | None) -> _DnsEngine:
+        eng = _DnsEngine(
+            upstream_ip="8.8.8.8",
+            upstream_port=53,
+            forward_unmatched=True,
+            flatten_cnames=True,
+            log_queries=False,
+            rewrite_rules={},
+            cache_ttl=0,
+            record_ttl=record_ttl,
+        )
+        eng.transport = transport
+        return eng
+
+    @pytest.mark.parametrize(("record_ttl", "want"), [(None, 60), (300, 300)])
+    async def test_registered_a_record_ttl(self, record_ttl: int | None, want: int) -> None:
+        transport = MagicMock()
+        eng = self._engine(transport, record_ttl)
+        eng.update_records([
+            ("app.example.com", RecordType.A.value, "192.168.1.10", "h/c"),
+            ("*.wild.example.com", RecordType.A.value, "192.168.1.11", "h/c"),
+        ])
+
+        for name in ("app.example.com", "x.wild.example.com"):
+            assert eng.try_fast_reply(_build_query(name, QTYPE.A), ("127.0.0.1", 12345))
+            reply = _parse_reply(transport.sendto.call_args[0][0])
+            assert [rr.ttl for rr in reply.rr] == [want], name
+
+    @pytest.mark.parametrize(("record_ttl", "want"), [(None, 3600), (300, 300)])
+    async def test_flattened_cname_ttl(self, record_ttl: int | None, want: int) -> None:
+        transport = MagicMock()
+        eng = self._engine(transport, record_ttl)
+        eng.update_records([
+            ("app.example.com", RecordType.CNAME.value, "host1.internal", "h1/c"),
+            ("app.example.com", RecordType.CNAME.value, "host2.internal", "h2/c"),
+        ])
+
+        async def mock_upstream(domain, qtype, req_id):
+            ip = {"host1.internal": "192.168.1.10", "host2.internal": "192.168.1.20"}[domain]
+            return [_make_rr_a(domain, ip, ttl=3600)]
+
+        with patch.object(eng, "_upstream_resolve", side_effect=mock_upstream):
+            await eng.handle_query(_build_query("app.example.com", QTYPE.A), ("127.0.0.1", 12345))
+
+        reply = _parse_reply(transport.sendto.call_args[0][0])
+        assert sorted(str(rr.rdata) for rr in reply.rr) == ["192.168.1.10", "192.168.1.20"]
+        assert [rr.ttl for rr in reply.rr] == [want, want]
+
+    async def test_forwarded_answers_keep_upstream_ttl(self) -> None:
+        transport = MagicMock()
+        eng = self._engine(transport, 300)
+
+        async def mock_upstream(domain, qtype, req_id):
+            return [_make_rr_a(domain, "93.184.216.34", ttl=3600)]
+
+        with patch.object(eng, "_upstream_resolve", side_effect=mock_upstream):
+            await eng.handle_query(_build_query("example.org", QTYPE.A), ("127.0.0.1", 12345))
+
+        reply = _parse_reply(transport.sendto.call_args[0][0])
+        assert [rr.ttl for rr in reply.rr] == [3600]
+
+    async def test_plugin_passes_record_ttl_to_engine(self) -> None:
+        plugin = DnsServerPlugin()
+        with patch.object(DnsServerPlugin, "_start_single_server", new=AsyncMock()):
+            await plugin.configure({"workers": 1, "upstream_server_ip": "8.8.8.8", "record_ttl": 300})
+        assert _engine(plugin)._record_ttl == 300

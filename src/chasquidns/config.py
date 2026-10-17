@@ -44,6 +44,10 @@ class DnsServerPluginConfig(BaseModel):
     upstream_cache_ttl: int
     workers: int = 0  # 0 = auto (cpu_count), 1 = single-process
     blocked_response_subnets: list[str] = Field(default_factory=list)
+    # TTL in seconds for answers to registered names. Unset keeps the
+    # defaults: 60s for A records, and for flattened CNAMEs the TTL of the
+    # target's upstream A record.
+    record_ttl: int | None = Field(default=None, gt=0)
 
     @field_validator("blocked_response_subnets")
     @classmethod

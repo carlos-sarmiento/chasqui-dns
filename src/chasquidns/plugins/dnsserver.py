@@ -65,6 +65,9 @@ QTYPE_HTTPS = 65
 _QUERY_LOG_INTERVAL = 60
 _BlockedNetwork = IPv4Network | IPv6Network
 
+# TTL for registered A records when record_ttl is not configured
+_DEFAULT_A_RECORD_TTL = 60
+
 
 def _parse_blocked_response_subnets(subnets: list[str]) -> list[_BlockedNetwork]:
     return [ipaddress.ip_network(subnet) for subnet in subnets]
@@ -73,6 +76,7 @@ def _parse_blocked_response_subnets(subnets: list[str]) -> list[_BlockedNetwork]
 def _build_record_caches(
     records: list[tuple[str, str, str, str]],
     blocked_response_subnets: list[_BlockedNetwork] | None = None,
+    a_record_ttl: int = _DEFAULT_A_RECORD_TTL,
 ) -> tuple[
     dict[str, list[tuple[RecordType, str, str]]],
     dict[str, list[RR]],
@@ -101,7 +105,7 @@ def _build_record_caches(
         for rec_type, target, _ in recs:
             if rec_type == RecordType.A:
                 if not _is_blocked_ip(target, blocked_response_subnets):
-                    a_records.append(RR(domain, QTYPE.A, rdata=A(target), ttl=60))
+                    a_records.append(RR(domain, QTYPE.A, rdata=A(target), ttl=a_record_ttl))
             elif rec_type == RecordType.CNAME:
                 has_cname = True
         if has_cname:
@@ -157,6 +161,7 @@ def _dns_worker(
     rewrite_rules: dict[str, str],
     cache_ttl: int,
     blocked_response_subnets: list[str],
+    record_ttl: int | None,
     pipe: Connection,
 ) -> None:
     """DNS worker process entry point. Runs its own event loop."""
@@ -170,6 +175,7 @@ def _dns_worker(
         rewrite_rules=rewrite_rules,
         cache_ttl=cache_ttl,
         blocked_response_subnets=blocked_response_subnets,
+        record_ttl=record_ttl,
     )
 
     async def _run() -> None:
@@ -230,6 +236,7 @@ class _DnsEngine:
         rewrite_rules: dict[str, str],
         cache_ttl: int,
         blocked_response_subnets: list[str] | None = None,
+        record_ttl: int | None = None,
     ) -> None:
         self._upstream_ip = upstream_ip
         self._upstream_port = upstream_port
@@ -238,6 +245,7 @@ class _DnsEngine:
         self._log_queries = log_queries
         self._rewrite_rules = rewrite_rules
         self._cache_ttl = cache_ttl
+        self._record_ttl = record_ttl
         self._blocked_response_subnets = _parse_blocked_response_subnets(
             blocked_response_subnets if blocked_response_subnets is not None else []
         )
@@ -251,7 +259,11 @@ class _DnsEngine:
     def update_records(self, serialized: list[tuple[str, str, str, str]]) -> None:
         """Rebuild caches from serialized record tuples."""
         self._records, self._a_record_cache, self._cname_domains = (
-            _build_record_caches(serialized, self._blocked_response_subnets)
+            _build_record_caches(
+                serialized,
+                self._blocked_response_subnets,
+                self._record_ttl or _DEFAULT_A_RECORD_TTL,
+            )
         )
 
     def _find_matching_domain(self, qname: str) -> str | None:
@@ -466,7 +478,8 @@ class _DnsEngine:
             for rr in upstream:
                 if self._flatten_cnames:
                     if rr.rtype == QTYPE.A:
-                        results.append(RR(original, QTYPE.A, rdata=rr.rdata, ttl=rr.ttl))
+                        ttl = self._record_ttl or rr.ttl
+                        results.append(RR(original, QTYPE.A, rdata=rr.rdata, ttl=ttl))
                 else:
                     results.append(rr)
 
@@ -597,6 +610,7 @@ class DnsServerPlugin(ChasquiPlugin):
         cache_ttl = config.get("upstream_cache_ttl", 0)
         blocked_response_subnets = config.get("blocked_response_subnets", [])
         _parse_blocked_response_subnets(blocked_response_subnets)
+        record_ttl = config.get("record_ttl")
 
         log.info(
             "DNS server configuring",
@@ -607,6 +621,7 @@ class DnsServerPlugin(ChasquiPlugin):
             flatten_cnames=flatten_cnames,
             rewrites=list(rewrite_rules.keys()),
             blocked_response_subnets=blocked_response_subnets,
+            record_ttl=record_ttl,
         )
 
         if workers <= 1:
@@ -621,6 +636,7 @@ class DnsServerPlugin(ChasquiPlugin):
                 rewrite_rules=rewrite_rules,
                 cache_ttl=cache_ttl,
                 blocked_response_subnets=blocked_response_subnets,
+                record_ttl=record_ttl,
             )
             self._server_task = asyncio.create_task(self._start_single_server())
         else:
@@ -641,6 +657,7 @@ class DnsServerPlugin(ChasquiPlugin):
                         rewrite_rules,
                         cache_ttl,
                         blocked_response_subnets,
+                        record_ttl,
                         child_conn,
                     ),
                     daemon=True,

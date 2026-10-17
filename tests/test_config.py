@@ -120,6 +120,24 @@ class TestServerConfig:
     def test_dnsserver_blocks_no_subnets_by_default(self, dns_plugin_config: DnsServerPluginConfig) -> None:
         assert dns_plugin_config.blocked_response_subnets == []
 
+    def test_dnsserver_record_ttl_defaults_to_unset(self, dns_plugin_config: DnsServerPluginConfig) -> None:
+        assert dns_plugin_config.record_ttl is None
+
+    @pytest.mark.parametrize("record_ttl", [0, -1])
+    def test_dnsserver_rejects_non_positive_record_ttl(self, record_ttl: int) -> None:
+        with pytest.raises(ValueError):
+            DnsServerPluginConfig(
+                port=53,
+                upstream_server_ip="8.8.8.8",
+                upstream_server_port=53,
+                forward_unmatched=True,
+                rewritten_domains={},
+                flatten_cnames=True,
+                log_queries=False,
+                upstream_cache_ttl=60,
+                record_ttl=record_ttl,
+            )
+
     def test_dnsserver_rejects_invalid_blocked_subnet(self) -> None:
         with pytest.raises(ValueError):
             DnsServerPluginConfig(
