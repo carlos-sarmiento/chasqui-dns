@@ -118,6 +118,10 @@ log_level: debug
 listen:
   api_port: 8080
   api_bind: 0.0.0.0
+  # Proxies (e.g. a reverse proxy) whose X-Forwarded-For header is trusted when
+  # telling a sidecar its host name. Omit when sidecars connect directly.
+  trusted_proxies:
+    - 10.89.0.0/16
 
 auth:
   api_key: "shared-secret"
@@ -144,7 +148,8 @@ plugins:
 
 ```yaml
 mode: sidecar
-host_id: "docker1.hosts.lan.example"
+host_id: auto
+host_domain: lan.example
 
 docker:
   socket: unix:///var/run/docker.sock
@@ -163,6 +168,19 @@ static_records:
     target: 10.0.50.2
     description: "NAS"
 ```
+
+`host_id` names the host that CNAME records point at. Set it to the host's
+FQDN, or to `auto` to have the servers work it out. With `auto`, the sidecar
+calls each server's `GET /api/v1/whoami` in turn at startup. The server
+reverse-resolves the IP it sees the sidecar connect from and returns the names
+that resolve back to it. The sidecar keeps the names inside `host_domain` and
+uses the first one in sorted order. Until a server returns one, it retries
+every `heartbeat_interval` without reporting. Every `host_id_check_interval`
+seconds (default 300) it checks again, and it exits once its name is no longer
+returned, so the restart policy starts it again under the new name.
+
+A server reached through a proxy on the sidecar's own host sees a Docker bridge
+address with no name, so list servers on other hosts too.
 
 ## Deployment
 

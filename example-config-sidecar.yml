@@ -2,7 +2,9 @@ mode: sidecar
 
 log_level: debug
 
-host_id: "docker1.hosts.lan.example"
+# "auto" asks the servers for this host's name; or set the FQDN directly.
+host_id: auto
+host_domain: lan.example
 
 docker:
   socket: unix:///var/run/docker.sock

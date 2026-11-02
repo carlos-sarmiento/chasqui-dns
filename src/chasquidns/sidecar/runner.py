@@ -6,11 +6,12 @@ import asyncio
 import os
 import time
 
-from ..config import SidecarConfig, StaticRecord
+from ..config import HOST_ID_AUTO, SidecarConfig, StaticRecord
 from ..log import get_logger
 from ..models import DnsRecord, RecordSource, RecordType
 from .config_watcher import ConfigWatcher
 from .docker_watcher import DockerWatcher
+from .host_identity import host_names
 from .reporter import Reporter
 
 log = get_logger("sidecar.runner")
@@ -20,9 +21,19 @@ class ReportsUnacknowledged(RuntimeError):
     """No server has acknowledged a report within report_ack_timeout."""
 
 
+class HostIdChanged(RuntimeError):
+    """The auto-detected host_id no longer resolves to this host."""
+
+
 class SidecarRunner:
-    def __init__(self, config: SidecarConfig) -> None:
+    def __init__(self, config: SidecarConfig, detect_host_id: bool = False) -> None:
+        """Run a sidecar whose config.host_id is already resolved.
+
+        detect_host_id marks config.host_id as auto-detected, so it is
+        rechecked every host_id_check_interval.
+        """
         self._config = config
+        self._detect_host_id = detect_host_id
         self._docker_records: list[DnsRecord] = []
         self._static_records: list[DnsRecord] = self._load_static_records()
         self._reporter = Reporter(config)
@@ -163,6 +174,8 @@ class SidecarRunner:
 
     async def _on_config_reload(self, config: SidecarConfig) -> None:
         log.info("config reloaded, updating static records")
+        if config.host_id == HOST_ID_AUTO:
+            config = config.model_copy(update={"host_id": self._config.host_id})
         self._config = config
         self._static_records = self._load_static_records()
         self._change_event.set()
@@ -210,6 +223,22 @@ class SidecarRunner:
                     f"no server acknowledged a report for {unacknowledged:.0f}s"
                 )
 
+    async def _host_id_check_loop(self) -> None:
+        """Exit once the servers stop resolving this host to its host_id.
+
+        A host renamed after the sidecar started keeps reporting under the
+        old name until the restart policy starts it again under the new one.
+        Lookups that find no names are ignored, since servers can be briefly
+        unreachable.
+        """
+        while True:
+            await asyncio.sleep(self._config.host_id_check_interval)
+            names = await host_names(self._config)
+            if names and self._config.host_id not in names:
+                raise HostIdChanged(
+                    f"host_id {self._config.host_id} no longer resolves to this host; servers report {names}"
+                )
+
     def stop(self) -> None:
         """Request graceful shutdown."""
         self._stop_event.set()
@@ -223,6 +252,8 @@ class SidecarRunner:
             asyncio.create_task(self._docker_watcher.run()),
             asyncio.create_task(self._report_loop()),
         ]
+        if self._detect_host_id:
+            tasks.append(asyncio.create_task(self._host_id_check_loop()))
 
         config_path = os.environ.get("CHASQUI_CONFIG", "config.yml")
         if config_path:

@@ -153,6 +153,14 @@ class TestServerConfig:
             )
 
 
+    def test_trusted_proxies_default_empty(self) -> None:
+        assert ListenConfig(api_port=8080, api_bind="0.0.0.0").trusted_proxies == []
+
+    def test_trusted_proxies_rejects_invalid_network(self) -> None:
+        with pytest.raises(ValueError):
+            ListenConfig(api_port=8080, api_bind="0.0.0.0", trusted_proxies=["not-a-cidr"])
+
+
 class TestSidecarConfig:
     def test_valid_sidecar_config(self, sidecar_config: SidecarConfig) -> None:
         assert sidecar_config.mode == "sidecar"
@@ -233,6 +241,43 @@ class TestSidecarConfig:
                 servers=[ServerTarget(url="http://s:8080", api_key="k")],
                 heartbeat_interval=30,
                 report_ack_timeout=0,
+            )
+
+
+    def test_auto_host_id_requires_host_domain(self) -> None:
+        with pytest.raises(ValueError, match="host_domain is required"):
+            SidecarConfig(
+                mode="sidecar",
+                log_level="info",
+                host_id="auto",
+                docker=DockerConfig(socket="unix:///var/run/docker.sock", label_prefix="dns-sync."),
+                servers=[ServerTarget(url="http://s:8080", api_key="k")],
+                heartbeat_interval=30,
+            )
+
+    def test_auto_host_id_with_host_domain(self) -> None:
+        cfg = SidecarConfig(
+            mode="sidecar",
+            log_level="info",
+            host_id="auto",
+            host_domain="lan.example",
+            docker=DockerConfig(socket="unix:///var/run/docker.sock", label_prefix="dns-sync."),
+            servers=[ServerTarget(url="http://s:8080", api_key="k")],
+            heartbeat_interval=30,
+        )
+        assert cfg.host_domain == "lan.example"
+        assert cfg.host_id_check_interval == 300
+
+    def test_host_id_check_interval_must_be_positive(self) -> None:
+        with pytest.raises(ValueError, match="host_id_check_interval must be positive"):
+            SidecarConfig(
+                mode="sidecar",
+                log_level="info",
+                host_id="h",
+                docker=DockerConfig(socket="unix:///var/run/docker.sock", label_prefix="dns-sync."),
+                servers=[ServerTarget(url="http://s:8080", api_key="k")],
+                heartbeat_interval=30,
+                host_id_check_interval=0,
             )
 
 

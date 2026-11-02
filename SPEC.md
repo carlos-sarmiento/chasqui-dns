@@ -67,6 +67,9 @@ simultaneously.
 - Pushes full record set to all configured servers on every change
 - Periodic full sync as a heartbeat (configurable interval, default 30s)
 - Includes host identity metadata (hostname, IP) with each report
+- With `host_id: auto`, asks the servers for its host name before the first
+  report (see `GET /api/v1/whoami`) and exits with status 1 once that name no
+  longer resolves to the host, so the restart policy picks up a rename
 - Exits with status 1 when no server has acknowledged a report for
   `report_ack_timeout` seconds (default 120s, below the server's
   `remove_after`), so the container restart policy restarts it. A restart
@@ -152,6 +155,20 @@ cross-server queries)
 **`GET /api/v1/hosts`** — Returns registered sidecar hosts with status
 
 **`GET /api/v1/health`** — Server health check
+
+**`GET /api/v1/whoami`** — Returns the caller's IP and the host names that
+resolve to it. The server reverse-resolves the IP, keeps the PTR names whose
+forward lookup returns that IP, and sorts them. It uses `X-Forwarded-For` only
+when the connection comes from a `listen.trusted_proxies` network. Requires
+the API key.
+
+```json
+{
+  "status": "ok",
+  "ip": "10.0.50.3",
+  "names": ["devhost.hosts.lan.example", "devmachine.hosts.lan.example"]
+}
+```
 
 ### Authentication
 
@@ -241,6 +258,8 @@ log_level: debug
 listen:
   api_port: 8080        # HTTP API + Web UI
   api_bind: 0.0.0.0
+  trusted_proxies:      # optional; proxies whose X-Forwarded-For is trusted
+    - 10.89.0.0/16
 
 auth:
   api_key: "shared-secret-here"
@@ -281,7 +300,9 @@ mode: sidecar
 
 log_level: debug
 
-host_id: "docker1.hosts.lan.example"  # optional, auto-detected from hostname
+host_id: auto                    # or an FQDN, e.g. "docker1.hosts.lan.example"
+host_domain: lan.example      # required with auto; detected name must be in it
+host_id_check_interval: 300      # seconds between rechecks of a detected name
 
 docker:
   socket: unix:///var/run/docker.sock

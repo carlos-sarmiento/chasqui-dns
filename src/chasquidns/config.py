@@ -22,6 +22,16 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 class ListenConfig(BaseModel):
     api_port: int
     api_bind: str
+    # Proxies whose X-Forwarded-For header is trusted when identifying the
+    # client of /api/v1/whoami. Leave empty when sidecars connect directly.
+    trusted_proxies: list[str] = Field(default_factory=list)
+
+    @field_validator("trusted_proxies")
+    @classmethod
+    def _validate_trusted_proxies(cls, v: list[str]) -> list[str]:
+        for network in v:
+            ipaddress.ip_network(network)
+        return v
 
 
 class AuthConfig(BaseModel):
@@ -116,10 +126,22 @@ class StaticRecord(BaseModel):
     description: str
 
 
+# host_id value that asks the servers for this host's name at startup.
+HOST_ID_AUTO = "auto"
+
+
 class SidecarConfig(BaseModel):
     mode: str
     log_level: str
+    # The host's FQDN, or "auto" to use the name the servers find by reverse
+    # lookup of this host's IP. "auto" requires host_domain.
     host_id: str
+    # Domain a detected host_id must belong to, e.g. "lan.example".
+    host_domain: str | None = None
+    # Seconds between checks that an auto-detected host_id still resolves to
+    # this host. The sidecar exits when it no longer does, so it restarts
+    # under its new name.
+    host_id_check_interval: int = 300
     docker: DockerConfig
     servers: list[ServerTarget]
     heartbeat_interval: int
@@ -143,6 +165,19 @@ class SidecarConfig(BaseModel):
         if v <= 0:
             raise ValueError("report_ack_timeout must be positive")
         return v
+
+    @field_validator("host_id_check_interval")
+    @classmethod
+    def _positive_host_id_check_interval(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("host_id_check_interval must be positive")
+        return v
+
+    @model_validator(mode="after")
+    def _require_host_domain_for_auto(self) -> "SidecarConfig":
+        if self.host_id == HOST_ID_AUTO and not self.host_domain:
+            raise ValueError(f"host_domain is required when host_id is '{HOST_ID_AUTO}'")
+        return self
 
 
 # ── Loader ─────────────────────────────────────────────────────────

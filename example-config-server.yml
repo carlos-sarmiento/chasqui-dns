@@ -5,6 +5,8 @@ log_level: debug
 listen:
   api_port: 8080
   api_bind: 0.0.0.0
+  # trusted_proxies:
+  #   - 10.89.0.0/16
 
 auth:
   api_key: "your-shared-secret-here"

@@ -7,7 +7,7 @@ import asyncio
 import os
 import signal
 
-from .config import ServerConfig, SidecarConfig, load_config
+from .config import HOST_ID_AUTO, ServerConfig, SidecarConfig, load_config
 from .log import get_logger, setup_logging
 
 
@@ -19,6 +19,35 @@ async def run_server(config: ServerConfig) -> None:
 
     app = create_app(config)
     await start_server(app, config)
+
+
+async def run_sidecar(config: SidecarConfig, stop_event: asyncio.Event) -> int:
+    from .sidecar.host_identity import wait_for_host_id
+    from .sidecar.runner import SidecarRunner
+
+    log = get_logger("sidecar")
+    detect_host_id = config.host_id == HOST_ID_AUTO
+    if detect_host_id:
+        host_id = await wait_for_host_id(config, stop_event)
+        if host_id is None:
+            return 0
+        config = config.model_copy(update={"host_id": host_id})
+    log.info("starting ChasquiDNS sidecar", host_id=config.host_id)
+
+    runner = SidecarRunner(config, detect_host_id=detect_host_id)
+    runner_task = asyncio.create_task(runner.run())
+    stop_task = asyncio.create_task(stop_event.wait())
+    await asyncio.wait({runner_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+    exit_code = 0
+    if runner_task.done():
+        # The runner stopped on its own after a failure; exit non-zero so
+        # the container restart policy brings the sidecar back.
+        exit_code = runner_task.result()
+    else:
+        runner.stop()
+        await asyncio.wait({runner_task}, timeout=5)
+    stop_task.cancel()
+    return exit_code
 
 
 async def async_main(config: ServerConfig | SidecarConfig) -> None:
@@ -34,23 +63,7 @@ async def async_main(config: ServerConfig | SidecarConfig) -> None:
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop_event.set)
 
-        from .sidecar.runner import SidecarRunner
-
-        log = get_logger("sidecar")
-        log.info("starting ChasquiDNS sidecar", host_id=config.host_id)
-
-        runner = SidecarRunner(config)
-        runner_task = asyncio.create_task(runner.run())
-        stop_task = asyncio.create_task(stop_event.wait())
-        await asyncio.wait({runner_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
-        if runner_task.done():
-            # The runner stopped on its own after a failure; exit non-zero so
-            # the container restart policy brings the sidecar back.
-            exit_code = runner_task.result()
-        else:
-            runner.stop()
-            await asyncio.wait({runner_task}, timeout=5)
-        stop_task.cancel()
+        exit_code = await run_sidecar(config, stop_event)
 
     get_logger("main").info("shutting down", exit_code=exit_code)
     os._exit(exit_code)

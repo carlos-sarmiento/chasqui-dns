@@ -9,7 +9,8 @@ import pytest
 
 from chasquidns.config import SidecarConfig
 from chasquidns.models import DnsRecord
-from chasquidns.sidecar.runner import ReportsUnacknowledged, SidecarRunner
+from chasquidns.sidecar import runner as runner_module
+from chasquidns.sidecar.runner import HostIdChanged, ReportsUnacknowledged, SidecarRunner
 
 
 def _make_sidecar_config(**overrides) -> SidecarConfig:
@@ -115,3 +116,50 @@ class TestRun:
         runner.stop()
 
         assert await asyncio.wait_for(task, timeout=5) == 0
+
+
+class TestHostIdCheck:
+    def _runner(self, monkeypatch: pytest.MonkeyPatch, answers: list[list[str]]) -> SidecarRunner:
+        async def fake_host_names(config: SidecarConfig) -> list[str]:
+            return answers.pop(0) if answers else await asyncio.Event().wait()
+
+        monkeypatch.setattr(runner_module, "host_names", fake_host_names)
+        return SidecarRunner(
+            _make_sidecar_config(host_domain="lan.example", host_id_check_interval=1),
+            detect_host_id=True,
+        )
+
+    async def test_exits_when_host_id_no_longer_resolves_to_this_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        runner = self._runner(monkeypatch, [["renamed.hosts.lan.example"]])
+        monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+
+        with pytest.raises(HostIdChanged):
+            await asyncio.wait_for(runner._host_id_check_loop(), timeout=1)
+
+    async def test_keeps_running_while_host_id_is_among_the_names(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A server listing a second name, or none at all, is not a rename.
+        runner = self._runner(
+            monkeypatch,
+            [["alias.hosts.lan.example", "test.hosts.lan.example"], []],
+        )
+        monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+
+        loop = asyncio.create_task(runner._host_id_check_loop())
+        await asyncio.wait({loop}, timeout=0.1)
+
+        assert not loop.done()
+        loop.cancel()
+
+    async def test_config_reload_keeps_the_detected_host_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        runner = self._runner(monkeypatch, [])
+
+        await runner._on_config_reload(_make_sidecar_config(host_id="auto", host_domain="lan.example"))
+
+        assert runner._config.host_id == "test.hosts.lan.example"
+
+
+_real_sleep = asyncio.sleep
+
+
+async def _no_sleep(delay: float, *args, **kwargs) -> None:
+    await _real_sleep(0)

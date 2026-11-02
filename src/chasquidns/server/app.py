@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,6 +20,7 @@ from ..config import ServerConfig
 from ..log import get_logger
 from ..models import DnsRecord, HostReport, HostStatus, RecordSource, RecordType
 from ..plugins.registry import PluginRegistry
+from .host_lookup import client_ip, lookup_host_names
 from .record_store import RecordStore
 from .tailer import Tailer
 
@@ -131,6 +133,7 @@ def create_app(config: ServerConfig) -> FastAPI:
         on_change=_on_records_changed,
     )
     _registry = PluginRegistry()
+    trusted_proxies = [ipaddress.ip_network(n) for n in config.listen.trusted_proxies]
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -168,6 +171,20 @@ def create_app(config: ServerConfig) -> FastAPI:
         await store.update(body)
         log.info("report received", host_id=body.host_id, records=len(body.records))
         return {"status": "ok"}
+
+    @app.get("/api/v1/whoami")
+    async def whoami(request: Request, _: None = Depends(_check_auth)) -> dict[str, Any]:
+        """Report the caller's IP and the host names that resolve to it."""
+        ip = client_ip(
+            request.client.host if request.client else None,
+            request.headers.get("X-Forwarded-For"),
+            trusted_proxies,
+        )
+        if ip is None:
+            raise HTTPException(status_code=400, detail="Cannot determine client IP")
+        names = await lookup_host_names(ip)
+        log.info("whoami", ip=ip, names=names)
+        return {"status": "ok", "ip": ip, "names": names}
 
     @app.get("/api/v1/records")
     async def get_records() -> list[dict[str, Any]]:
