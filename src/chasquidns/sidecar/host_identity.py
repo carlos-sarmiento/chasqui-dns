@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from time import monotonic
 
 import httpx
 
@@ -46,21 +47,38 @@ async def host_names(config: SidecarConfig) -> list[str]:
     return []
 
 
+class HostIdUndetected(RuntimeError):
+    """No server named this host within report_ack_timeout."""
+
+
 async def wait_for_host_id(config: SidecarConfig, stop_event: asyncio.Event) -> str | None:
     """Detect this host's host_id, retrying every heartbeat until found.
 
     Several names can point at one host; any of them serves as a CNAME
     target, so the first in sorted order is used to keep the choice stable
     across restarts. Returns None if stop_event is set first.
+
+    Raises HostIdUndetected after report_ack_timeout without a name, for the
+    same reason the runner exits on unacknowledged reports: the cause is
+    often this container's networking, e.g. Docker falling back to public
+    DNS after the host lost its DHCP lease, and only a restart gives the
+    container fresh DNS.
     """
+    deadline = monotonic() + config.report_ack_timeout
     stop_task = asyncio.create_task(stop_event.wait())
     try:
         while True:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise _undetected(config)
             lookup = asyncio.create_task(host_names(config))
-            await asyncio.wait({lookup, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({lookup, stop_task}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             if stop_task.done():
                 lookup.cancel()
                 return None
+            if not lookup.done():
+                lookup.cancel()
+                raise _undetected(config)
             names = lookup.result()
             if names:
                 log.info("detected host_id", host_id=names[0], names=names)
@@ -70,11 +88,20 @@ async def wait_for_host_id(config: SidecarConfig, stop_event: asyncio.Event) -> 
                 host_domain=config.host_domain,
                 retry_in=config.heartbeat_interval,
             )
-            await asyncio.wait({stop_task}, timeout=config.heartbeat_interval)
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise _undetected(config)
+            await asyncio.wait({stop_task}, timeout=min(config.heartbeat_interval, remaining))
             if stop_task.done():
                 return None
     finally:
         stop_task.cancel()
+
+
+def _undetected(config: SidecarConfig) -> HostIdUndetected:
+    return HostIdUndetected(
+        f"no server resolved this host to a name in {config.host_domain} for {config.report_ack_timeout}s"
+    )
 
 
 def _reported_names(resp: httpx.Response) -> list[str] | None:

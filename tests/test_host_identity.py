@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 
 import httpx
+import pytest
 import respx
 
 from chasquidns.config import SidecarConfig
-from chasquidns.sidecar.host_identity import host_names, wait_for_host_id
+from chasquidns.sidecar.host_identity import HostIdUndetected, host_names, wait_for_host_id
 
 SERVER_1 = "https://dns1.hosts.corp.example/chasqui"
 SERVER_2 = "https://dns2.hosts.corp.example/chasqui"
@@ -89,6 +90,38 @@ class TestWaitForHostId:
         host_id = await asyncio.wait_for(wait_for_host_id(_config(), asyncio.Event()), timeout=1)
 
         assert host_id == "docker1.hosts.lan.example"
+
+    @respx.mock
+    async def test_gives_up_when_the_budget_runs_out_between_lookups(self) -> None:
+        # Through a public resolver the servers' names may point somewhere that
+        # drops the connection; only a fresh container gets the LAN resolver.
+        respx.get(f"{SERVER_1}/api/v1/whoami").mock(side_effect=httpx.RemoteProtocolError("disconnected"))
+        respx.get(f"{SERVER_2}/api/v1/whoami").mock(side_effect=httpx.RemoteProtocolError("disconnected"))
+        config = _config(report_ack_timeout=1, heartbeat_interval=30)
+        loop = asyncio.get_running_loop()
+
+        started = loop.time()
+        with pytest.raises(HostIdUndetected):
+            await asyncio.wait_for(wait_for_host_id(config, asyncio.Event()), timeout=3)
+
+        # The heartbeat wait is cut short and no second lookup starts.
+        assert loop.time() - started < 2
+        assert respx.calls.call_count == 2
+
+    @respx.mock
+    async def test_gives_up_during_a_slow_lookup(self) -> None:
+        async def hang(request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(10)
+            return _whoami(["docker1.hosts.lan.example"])
+
+        respx.get(f"{SERVER_1}/api/v1/whoami").mock(side_effect=hang)
+        loop = asyncio.get_running_loop()
+
+        started = loop.time()
+        with pytest.raises(HostIdUndetected):
+            await asyncio.wait_for(wait_for_host_id(_config(report_ack_timeout=1), asyncio.Event()), timeout=3)
+
+        assert loop.time() - started < 2
 
     @respx.mock
     async def test_returns_none_when_stopped(self) -> None:

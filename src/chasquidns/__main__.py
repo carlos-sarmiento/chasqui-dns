@@ -22,13 +22,19 @@ async def run_server(config: ServerConfig) -> None:
 
 
 async def run_sidecar(config: SidecarConfig, stop_event: asyncio.Event) -> int:
-    from .sidecar.host_identity import wait_for_host_id
+    from .sidecar.host_identity import HostIdUndetected, wait_for_host_id
     from .sidecar.runner import SidecarRunner
 
     log = get_logger("sidecar")
     detect_host_id = config.host_id == HOST_ID_AUTO
     if detect_host_id:
-        host_id = await wait_for_host_id(config, stop_event)
+        try:
+            host_id = await wait_for_host_id(config, stop_event)
+        except HostIdUndetected as e:
+            # Exit non-zero so the container restart policy starts the
+            # sidecar again with fresh networking.
+            log.error("giving up on host_id detection", error=str(e))
+            return 1
         if host_id is None:
             return 0
         config = config.model_copy(update={"host_id": host_id})
