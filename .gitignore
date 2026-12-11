@@ -10,3 +10,6 @@ build/
 .pytest_cache/
 uv.lock
 test-local-config.yml
+
+# Build the Go DNS poller from source (cd cmd/dnspoll && go build); never commit the binary.
+/cmd/dnspoll/dnspoll
