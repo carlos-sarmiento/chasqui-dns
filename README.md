@@ -3,6 +3,112 @@
 > DNS record synchronization for Docker infrastructure.
 > Named after the Inca relay-runners who carried messages across the empire.
 
+## Quick Start
+
+This runs one server and one sidecar on a single machine with Docker. It needs
+Docker with the Compose plugin and `dig` (from `dnsutils` or `bind-utils`).
+
+```bash
+git clone https://github.com/carlos-sarmiento/chasqui-dns.git
+cd chasqui-dns
+docker build -t chasqui-dns .
+
+mkdir -p demo && cd demo
+API_KEY="$(openssl rand -hex 32)"
+
+cat > server.yml <<EOF
+mode: server
+log_level: info
+listen:
+  api_port: 8080
+  api_bind: 0.0.0.0
+auth:
+  api_key: "$API_KEY"
+staleness:
+  stale_after: 90
+  remove_after: 300
+plugins:
+  dnsserver:
+    port: 5053
+    # Docker's embedded resolver: it knows the demo's container names and
+    # forwards everything else.
+    upstream_server_ip: 127.0.0.11
+    upstream_server_port: 53
+    forward_unmatched: true
+    upstream_cache_ttl: 30
+    rewritten_domains: {}
+    flatten_cnames: false
+    log_queries: true
+EOF
+
+cat > sidecar.yml <<EOF
+mode: sidecar
+log_level: info
+# host_id must be a full DNS name the server can resolve. Here it is the
+# sidecar's network alias in compose.yml; on a real host, use its own name.
+host_id: demo-host.example.test
+docker:
+  socket: unix:///var/run/docker.sock
+  label_prefix: "dns-sync."
+servers:
+  - url: http://chasqui-server:8080
+    api_key: "$API_KEY"
+heartbeat_interval: 30
+static_records:
+  - domain: static.example.test
+    record_type: A
+    target: 192.0.2.10
+    description: "Static record from the sidecar config"
+EOF
+
+cat > compose.yml <<'EOF'
+services:
+  chasqui-server:
+    image: chasqui-dns
+    volumes:
+      - ./server.yml:/app/config.yml:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:5053:5053/udp"
+  chasqui-sidecar:
+    image: chasqui-dns
+    depends_on: [chasqui-server]
+    restart: unless-stopped
+    networks:
+      default:
+        aliases: [demo-host.example.test]
+    volumes:
+      - ./sidecar.yml:/app/config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+  whoami:
+    image: nginx:alpine
+    labels:
+      dns-sync.enable: "true"
+      dns-sync.domains: "whoami.example.test"
+      dns-sync.description: "Demo container"
+EOF
+
+docker compose up -d
+sleep 5
+dig @127.0.0.1 -p 5053 +short static.example.test   # 192.0.2.10
+dig @127.0.0.1 -p 5053 +short whoami.example.test   # CNAME to demo-host.example.test
+curl -s -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/api/v1/records
+```
+
+Open <http://127.0.0.1:8080/> for the dashboard. The dashboard page loads
+without a key, but its record and host lists need either the API key or an
+authenticating proxy (see [API authentication](#api-authentication)), so on a
+bare install it shows the server health only. `docker compose down` stops the
+demo.
+
+A sidecar normally runs on every Docker host and reports to one or more
+servers over the network. Set its `servers[].url` to each server's address and
+its `host_id` to that host's own DNS name (or `auto`, below). Container records
+are `CNAME`s to `host_id`. The server accepts one only when it can resolve the
+target, and answers it through `upstream_server_ip`, so that upstream resolver
+has to know your hosts' names. Point clients (or your main resolver, for the zones you want) at
+the servers' DNS port.
+
 ## Architecture
 
 ```text
@@ -214,7 +320,8 @@ address with no name, so list servers on other hosts too.
 
 ## Deployment
 
-The examples below run each ChasquiDNS role as a container.
+Each ChasquiDNS role runs as a container from the same image. The container
+reads `/app/config.yml`.
 
 ### Docker
 
@@ -222,15 +329,18 @@ The examples below run each ChasquiDNS role as a container.
 # Server
 docker run -d \
   -p 8080:8080 -p 5053:5053/udp \
-  -v ./config-server.yml:/app/config.yml \
+  -v ./config-server.yml:/app/config.yml:ro \
   chasqui-dns
 
 # Sidecar
 docker run -d \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
-  -v ./config-sidecar.yml:/app/config.yml \
+  -v ./config-sidecar.yml:/app/config.yml:ro \
   chasqui-dns
 ```
+
+Build the `chasqui-dns` image with `docker build -t chasqui-dns .` first. No
+prebuilt image is published yet.
 
 ### Environment Variables
 
@@ -267,6 +377,19 @@ No container label changes required — `dns-sync.*` labels work as-is.
 ## Development
 
 ```bash
-pip install -e .
-chasquidns -c example-config-server.yml
+uv sync --all-extras
+uv run pytest tests/ -v
+./run-server.sh     # local server: API on :8053, DNS on :5053/udp
+./run-sidecar.sh    # local sidecar reporting to it
 ```
+
+`example-config-server.yml` and `example-config-sidecar.yml` show every
+option. `HTTP_REPORT_CONTRACT.md` documents the report API for clients other
+than the sidecar, and `SPEC.md` holds the original design notes.
+
+`cmd/dnspoll` (Go), `dns_poll.py`, `dns_poll.sh` and `scripts/dns_stress.py`
+are load-testing helpers. Build the Go one with `cd cmd/dnspoll && go build`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
