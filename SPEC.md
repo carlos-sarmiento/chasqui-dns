@@ -218,7 +218,7 @@ Full-featured DNS server. Carries forward from V1:
 - Forward unmatched queries
 - Domain rewriting rules (`corp.example` → `lan.example`)
 - CNAME flattening
-- Query logging (structured, to OpenObserve)
+- Query logging (structured, to the console)
 - AAAA → empty response (no IPv6)
 - HTTPS record → empty response
 
@@ -284,13 +284,6 @@ plugins:
   # print_all_labels:
   #   target_file: /config/labels.txt
   #   run_once: true
-
-open_observe:
-  instance_host: "dns-server-1"
-  url: "https://central-logs.corp.example/"
-  stream: "chasqui_dns"
-  username: "chasqui@corp.example"
-  password: "secret"
 ```
 
 ### Sidecar Config (`config.yml`)
@@ -327,13 +320,6 @@ static_records:
     record_type: A
     target: 10.0.50.50
     description: "Network printer"
-
-open_observe:
-  instance_host: "sidecar-1"
-  url: "https://central-logs.corp.example/"
-  stream: "chasqui_dns"
-  username: "chasqui@corp.example"
-  password: "secret"
 ```
 
 ## Config Validation
@@ -367,7 +353,7 @@ chasquidns/
 │       ├── __main__.py          # entrypoint
 │       ├── config.py            # config loading + validation
 │       ├── models.py            # DnsRecord, HostReport, etc.
-│       ├── logging.py           # structured logging + OpenObserve
+│       ├── logging.py           # structured logging
 │       ├── server/
 │       │   ├── __init__.py
 │       │   ├── app.py           # HTTP API + Web UI server
