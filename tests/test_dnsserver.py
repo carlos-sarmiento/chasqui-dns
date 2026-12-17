@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -604,14 +605,119 @@ class TestUpstreamForwarding:
         eng._upstream_port = 5353
 
         with patch.object(eng, "_udp_query", new_callable=AsyncMock) as mock_udp:
-            resp = DnsLibRecord(DNSHeader(id=0, qr=1), q=DNSQuestion("test.com"))
-            mock_udp.return_value = resp.pack()
+            mock_udp.return_value = DnsLibRecord(DNSHeader(id=0, qr=1), q=DNSQuestion("test.com"))
 
             await eng._upstream_resolve("test.com", QTYPE.A, "req1")
             mock_udp.assert_awaited_once()
             _, ip, port = mock_udp.call_args[0]
             assert ip == "1.1.1.1"
             assert port == 5353
+
+
+class _FakeUpstream(asyncio.DatagramProtocol):
+    """A local UDP upstream that answers each query with scripted datagrams."""
+
+    def __init__(self, respond) -> None:
+        self._respond = respond
+        self.queries: list[DnsLibRecord] = []
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport) -> None:  # type: ignore[override]
+        self.transport = transport
+
+    def datagram_received(self, data: bytes, addr) -> None:
+        query = DnsLibRecord.parse(data)
+        self.queries.append(query)
+        assert self.transport is not None
+        for datagram in self._respond(query):
+            self.transport.sendto(datagram, addr)
+
+
+def _answer(query: DnsLibRecord, ip: str, *, txid: int | None = None, qname: str | None = None) -> bytes:
+    reply = query.reply()
+    if txid is not None:
+        reply.header.id = txid
+    if qname is not None:
+        reply.questions = [DNSQuestion(qname, query.q.qtype)]
+    reply.add_answer(RR(str(reply.q.qname), QTYPE.A, rdata=A(ip), ttl=60))
+    return reply.pack()
+
+
+class TestUpstreamValidation:
+    """_upstream_resolve against a real local UDP upstream."""
+
+    async def _resolve_with(self, respond, cache_ttl: int = 60):
+        loop = asyncio.get_running_loop()
+        transport, upstream = await loop.create_datagram_endpoint(
+            lambda: _FakeUpstream(respond), local_addr=("127.0.0.1", 0)
+        )
+        port = transport.get_extra_info("sockname")[1]
+        eng = _DnsEngine(
+            upstream_ip="127.0.0.1",
+            upstream_port=port,
+            forward_unmatched=True,
+            flatten_cnames=True,
+            log_queries=False,
+            rewrite_rules={},
+            cache_ttl=cache_ttl,
+            blocked_response_subnets=[],
+        )
+        try:
+            result = await eng._upstream_resolve("svc.example.com", QTYPE.A, "req")
+        finally:
+            transport.close()
+        return eng, upstream, result
+
+    async def test_query_ids_are_random(self) -> None:
+        ids = set()
+        for _ in range(8):
+            _, upstream, _ = await self._resolve_with(lambda q: [_answer(q, "10.0.0.1")])
+            ids.add(upstream.queries[0].header.id)
+        assert len(ids) > 1
+
+    async def test_accepts_matching_reply(self) -> None:
+        _, _, result = await self._resolve_with(lambda q: [_answer(q, "10.0.0.1")])
+        assert [str(rr.rdata) for rr in result] == ["10.0.0.1"]
+
+    async def test_ignores_forged_id_and_waits_for_the_real_reply(self) -> None:
+        def respond(q):
+            forged = _answer(q, "6.6.6.6", txid=(q.header.id + 1) % 0x10000)
+            return [forged, _answer(q, "10.0.0.1")]
+
+        eng, _, result = await self._resolve_with(respond)
+        assert [str(rr.rdata) for rr in result] == ["10.0.0.1"]
+        cached = eng._cache[("svc.example.com", QTYPE.A)][1]
+        assert [str(rr.rdata) for rr in cached] == ["10.0.0.1"]
+
+    async def test_ignores_reply_for_another_question(self) -> None:
+        def respond(q):
+            return [_answer(q, "6.6.6.6", qname="evil.example.com"), _answer(q, "10.0.0.1")]
+
+        _, _, result = await self._resolve_with(respond)
+        assert [str(rr.rdata) for rr in result] == ["10.0.0.1"]
+
+    async def test_only_forged_replies_time_out_without_caching(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        real_wait_for = asyncio.wait_for
+
+        async def short_wait_for(aw, timeout):
+            return await real_wait_for(aw, timeout=0.3)
+
+        monkeypatch.setattr("chasquidns.plugins.dnsserver.asyncio.wait_for", short_wait_for)
+        eng, _, result = await self._resolve_with(
+            lambda q: [_answer(q, "6.6.6.6", txid=(q.header.id + 1) % 0x10000)]
+        )
+        assert result == []
+        assert eng._cache == {}
+
+    async def test_error_rcode_is_not_cached(self) -> None:
+        def respond(q):
+            reply = q.reply()
+            reply.header.rcode = RCODE.SERVFAIL
+            return [reply.pack()]
+
+        eng, _, result = await self._resolve_with(respond)
+        assert result == []
+        assert eng._cache == {}
 
 
 class TestDomainRewriting:

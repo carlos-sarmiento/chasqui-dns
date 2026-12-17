@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import ipaddress
+import re
 import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -37,10 +39,87 @@ def _get_store() -> RecordStore:
     return _store
 
 
-def _check_auth(request: Request) -> None:
+_GROUP_NAME = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+
+
+def _bearer_valid(auth: str) -> bool:
+    """Whether auth is "Bearer <key>" for a configured key, in constant time."""
     assert _config is not None
-    auth = request.headers.get("Authorization", "")
-    if auth != f"Bearer {_config.auth.api_key}":
+    scheme, _, token = auth.partition(" ")
+    if scheme != "Bearer" or not token:
+        return False
+    supplied = token.encode()
+    valid = False
+    # Compare against every key so timing does not reveal which one matched.
+    for key in [_config.auth.api_key, *_config.auth.previous_api_keys]:
+        valid |= hmac.compare_digest(supplied, key.encode())
+    return valid
+
+
+def _check_auth(request: Request) -> None:
+    """Require a sidecar/tailer bearer key."""
+    if not _bearer_valid(request.headers.get("Authorization", "")):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _single_header(request: Request, name: str) -> str | None:
+    values = request.headers.getlist(name)
+    return values[0] if len(values) == 1 else None
+
+
+def _human_refusal(request: Request) -> str | None:
+    """Why a trusted proxy does not vouch for an allowed human, or None if it does."""
+    assert _config is not None
+    browser = _config.auth.browser
+    if browser is None:
+        return "browser access not configured"
+    # Identity headers count only from a configured proxy, judged by the
+    # socket peer, never by a forwarded address.
+    peer = request.client.host if request.client else None
+    try:
+        peer_ip = ipaddress.ip_address(peer or "")
+    except ValueError:
+        return "peer is not a trusted proxy"
+    if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped:
+        peer_ip = peer_ip.ipv4_mapped
+    proxies = [ipaddress.ip_network(n) for n in _config.listen.trusted_proxies]
+    if not any(peer_ip in network for network in proxies):
+        return "peer is not a trusted proxy"
+    if _single_header(request, "X-Auth-Kind") != "human":
+        return "no human identity"
+    if _single_header(request, "X-Auth-Issuer") != browser.issuer:
+        return "unexpected issuer"
+    if not _single_header(request, "X-Auth-Subject") or not _single_header(request, "X-Auth-Session"):
+        return "incomplete identity"
+    groups_header = _single_header(request, "X-Auth-Groups")
+    if groups_header is None:
+        return "missing groups"
+    groups = [g for g in groups_header.split(",") if g]
+    if any(not _GROUP_NAME.match(g) for g in groups):
+        return "malformed groups"
+    # The dashboard only reads; still refuse requests a browser marks as
+    # coming from another site.
+    if _single_header(request, "Sec-Fetch-Site") != "same-origin":
+        return "not a same-origin request"
+    if not set(groups) & set(browser.allowed_groups):
+        return "group not allowed"
+    return None
+
+
+def _check_read_auth(request: Request) -> None:
+    """Require a bearer key, or a trusted human for the dashboard.
+
+    A request that carries Authorization is judged on it alone; a bad key
+    never falls back to the browser identity.
+    """
+    auth = request.headers.get("Authorization")
+    if auth is not None:
+        if not _bearer_valid(auth):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return
+    refusal = _human_refusal(request)
+    if refusal is not None:
+        log.info("read refused", path=request.url.path, reason=refusal)
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
@@ -187,13 +266,13 @@ def create_app(config: ServerConfig) -> FastAPI:
         return {"status": "ok", "ip": ip, "names": names}
 
     @app.get("/api/v1/records")
-    async def get_records() -> list[dict[str, Any]]:
+    async def get_records(_: None = Depends(_check_read_auth)) -> list[dict[str, Any]]:
         store = _get_store()
         records = await store.get_records_with_expiry()
         return [r.model_dump() | {"expires_at": expires_at} for r, expires_at in records]
 
     @app.get("/api/v1/hosts")
-    async def get_hosts() -> list[dict[str, Any]]:
+    async def get_hosts(_: None = Depends(_check_read_auth)) -> list[dict[str, Any]]:
         store = _get_store()
         hosts = await store.get_hosts()
         return [h.model_dump() for h in hosts]

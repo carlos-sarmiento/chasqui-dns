@@ -125,6 +125,14 @@ listen:
 
 auth:
   api_key: "shared-secret"
+  # Keys still accepted while sidecars move to a new api_key (optional).
+  previous_api_keys: []
+  # Optional: humans signed in through an identity-aware proxy may read
+  # the dashboard. Omit to require the API key for every API call.
+  browser:
+    issuer: https://id.example.com
+    allowed_groups:
+      - admins
 
 staleness:
   stale_after: 90
@@ -136,13 +144,35 @@ plugins:
     upstream_server_ip: 10.0.50.1
     upstream_server_port: 53
     forward_unmatched: true
+    upstream_cache_ttl: 30
     rewritten_domains:
       corp.example: lan.example
     flatten_cnames: true
     log_queries: true
   dns_zone_file:
     target_file: /config/zones.txt
+    allow_duplicates: true
 ```
+
+#### API authentication
+
+`POST /api/v1/report` and `GET /api/v1/whoami` require
+`Authorization: Bearer <api_key>`. `GET /api/v1/records` and
+`GET /api/v1/hosts` accept the same key, or a human vouched for by a trusted
+proxy when `auth.browser` is set. Only `GET /api/v1/health` and the dashboard
+page itself are public.
+
+For a human, the request's socket peer must be in `listen.trusted_proxies`
+and carry exactly one each of `X-Auth-Kind: human`, `X-Auth-Issuer` equal to
+`auth.browser.issuer`, nonempty `X-Auth-Subject` and `X-Auth-Session`, and an
+`X-Auth-Groups` list containing one of `allowed_groups`. The browser must send
+`Sec-Fetch-Site: same-origin`. The proxy has to set these headers itself and
+strip any the client sends. A request with an `Authorization` header is judged
+on that header alone.
+
+To rotate the key, set the new `api_key`, move the old one to
+`previous_api_keys`, roll out the sidecars with the new key, then remove the
+old one.
 
 ### Sidecar (`config.yml`)
 

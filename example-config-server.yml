@@ -10,6 +10,11 @@ listen:
 
 auth:
   api_key: "your-shared-secret-here"
+  # previous_api_keys: []
+  # browser:
+  #   issuer: https://id.example.com
+  #   allowed_groups:
+  #     - admins
 
 staleness:
   stale_after: 90
@@ -42,3 +47,5 @@ plugins:
 #   api_key: "your-shared-secret-here"
 #   interval: 5
 #   host_id: "tailed"
+#   # TLS certificates are always verified; ca_file trusts a private CA.
+#   # ca_file: /config/ca.pem

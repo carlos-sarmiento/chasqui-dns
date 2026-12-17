@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket as _socket
+import ssl
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -15,6 +17,14 @@ from ..models import DnsRecord, HostReport
 from .record_store import RecordStore
 
 log = get_logger("server.tailer")
+
+
+def _is_ip(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 class Tailer:
@@ -29,24 +39,39 @@ class Tailer:
         # When chasqui IS the DNS server, it can't resolve its own tailing
         # target after startup. Resolve once and pin.
         parsed = urlparse(config.url)
+        self._parsed = parsed
         hostname = parsed.hostname
-        if hostname and not hostname.replace(".", "").isdigit():
+        self._hostname = hostname
+        if hostname and not _is_ip(hostname):
             try:
                 self._resolved_ip = _socket.gethostbyname(hostname)
                 log.info("tailer.resolved", hostname=hostname, ip=self._resolved_ip)
             except _socket.gaierror:
                 log.warning("tailer.resolve_failed", hostname=hostname)
 
-        # Monkey-patch: make httpx resolve this hostname to the pinned IP
-        self._original_getaddrinfo = _socket.getaddrinfo
-        self._hostname = hostname
+        # Certificates are always verified; ca_file replaces the system store.
+        verify: ssl.SSLContext | bool = True
+        if config.ca_file:
+            verify = ssl.create_default_context(cafile=config.ca_file)
+        self._client = httpx.AsyncClient(timeout=15, verify=verify)
 
-        self._client = httpx.AsyncClient(timeout=15, verify=False)
+    def _request_target(self) -> tuple[str, dict[str, str], dict[str, str]]:
+        """Return the URL, extra headers and request extensions for a poll.
 
-    def _patched_getaddrinfo(self, host, port, *args, **kwargs):
-        if self._resolved_ip and host == self._hostname:
-            return self._original_getaddrinfo(self._resolved_ip, port, *args, **kwargs)
-        return self._original_getaddrinfo(host, port, *args, **kwargs)
+        A pinned IP replaces the host in the URL, while the Host header and the
+        TLS server name (used for certificate verification) keep the original
+        hostname. Only this client's requests are affected.
+        """
+        path = f"{self._parsed.path.rstrip('/')}/api/v1/records"
+        if not self._resolved_ip or not self._hostname:
+            return f"{self._config.url.rstrip('/')}/api/v1/records", {}, {}
+        netloc = self._resolved_ip
+        if self._parsed.port:
+            netloc = f"{netloc}:{self._parsed.port}"
+        url = f"{self._parsed.scheme}://{netloc}{path}"
+        headers = {"Host": self._parsed.netloc.rpartition("@")[2]}
+        extensions = {"sni_hostname": self._hostname} if self._parsed.scheme == "https" else {}
+        return url, headers, extensions
 
     async def start(self) -> None:
         log.info(
@@ -55,9 +80,6 @@ class Tailer:
             interval=self._config.interval,
             host_id=self._config.host_id,
         )
-        # Install patched resolver if we have a pinned IP
-        if self._resolved_ip:
-            _socket.getaddrinfo = self._patched_getaddrinfo
         while True:
             try:
                 await self._poll()
@@ -66,12 +88,11 @@ class Tailer:
             await asyncio.sleep(self._config.interval)
 
     async def _poll(self) -> None:
-        url = f"{self._config.url.rstrip('/')}/api/v1/records"
-        headers = {}
+        url, headers, extensions = self._request_target()
         if self._config.api_key:
             headers["Authorization"] = f"Bearer {self._config.api_key}"
 
-        resp = await self._client.get(url, headers=headers)
+        resp = await self._client.get(url, headers=headers, extensions=extensions)
         resp.raise_for_status()
 
         raw_records = resp.json()

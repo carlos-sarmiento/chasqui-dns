@@ -20,6 +20,7 @@ import ipaddress
 import multiprocessing
 import os
 import pickle
+import secrets
 import socket
 import time
 from ipaddress import IPv4Network, IPv6Network
@@ -514,17 +515,16 @@ class _DnsEngine:
 
         try:
             q = DnsLibRecord(
-                DNSHeader(id=0, qr=0, rd=1),
+                DNSHeader(id=secrets.randbelow(0x10000), qr=0, rd=1),
                 q=DNSQuestion(domain, qtype),
             )
-            query_data = q.pack()
 
-            response_data = await asyncio.wait_for(
-                self._udp_query(query_data, self._upstream_ip, self._upstream_port),
+            response = await asyncio.wait_for(
+                self._udp_query(q, self._upstream_ip, self._upstream_port),
                 timeout=5.0,
             )
-
-            response = DnsLibRecord.parse(response_data)
+            if response.header.rcode != RCODE.NOERROR:
+                return []
             results = list(response.rr)
 
             if results and self._cache_ttl > 0:
@@ -538,9 +538,42 @@ class _DnsEngine:
             return []
 
     @staticmethod
-    async def _udp_query(data: bytes, ip: str, port: int) -> bytes:
+    def _matches_query(query: DnsLibRecord, data: bytes) -> DnsLibRecord | None:
+        """Parse data as the reply to query, or return None if it is not one.
+
+        A reply must carry the query's ID, be marked as a response, and echo
+        the query's single question. Anything else (a stray or forged
+        datagram) is ignored rather than answered.
+        """
+        try:
+            response = DnsLibRecord.parse(data)
+        except Exception:
+            return None
+        if response.header.id != query.header.id or response.header.qr != 1:
+            return None
+        if len(response.questions) != 1:
+            return None
+        asked, echoed = query.questions[0], response.questions[0]
+        if (
+            str(echoed.qname).lower() != str(asked.qname).lower()
+            or echoed.qtype != asked.qtype
+            or echoed.qclass != asked.qclass
+        ):
+            return None
+        return response
+
+    @staticmethod
+    async def _udp_query(query: DnsLibRecord, ip: str, port: int) -> DnsLibRecord:
+        """Send query to ip:port and wait for its matching reply.
+
+        The socket is connected to the upstream, so the kernel drops datagrams
+        from any other address, and it uses a fresh random source port for
+        each query. Datagrams that do not match the query are discarded and
+        the wait continues; the caller's timeout bounds it.
+        """
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[bytes] = loop.create_future()
+        fut: asyncio.Future[DnsLibRecord] = loop.create_future()
+        data = query.pack()
 
         class _UdpClient(asyncio.DatagramProtocol):
             def __init__(self) -> None:
@@ -551,8 +584,13 @@ class _DnsEngine:
                 transport.sendto(data)
 
             def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-                if not fut.done():
-                    fut.set_result(data)
+                if fut.done():
+                    return
+                response = _DnsEngine._matches_query(query, data)
+                if response is None:
+                    log.warning("dns.upstream_mismatched_reply", upstream=f"{ip}:{port}", source=f"{addr[0]}:{addr[1]}")
+                    return
+                fut.set_result(response)
                 if self.transport:
                     self.transport.close()
 
@@ -573,7 +611,6 @@ class _DnsEngine:
             return await fut
         finally:
             transport.close()
-
 
 # ── Plugin (main process) ────────────────────────────────────────
 

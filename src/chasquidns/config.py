@@ -34,8 +34,37 @@ class ListenConfig(BaseModel):
         return v
 
 
+class BrowserAuthConfig(BaseModel):
+    """Humans signed in through an identity-aware proxy (for the dashboard).
+
+    The proxy must replace the X-Auth-* identity headers on every request and
+    be listed in listen.trusted_proxies. Requests from any other peer never
+    get a human identity, whatever headers they carry.
+    """
+
+    # OIDC issuer the proxy reports in X-Auth-Issuer.
+    issuer: str = Field(min_length=1)
+    # Groups (from X-Auth-Groups) allowed to read records and hosts. An empty
+    # list admits nobody.
+    allowed_groups: list[str]
+
+
 class AuthConfig(BaseModel):
-    api_key: str
+    # Bearer key sidecars and tailers send.
+    api_key: str = Field(min_length=1)
+    # Keys still accepted while sidecars move to a new api_key. Remove them
+    # once every sidecar reports with the new key.
+    previous_api_keys: list[str] = Field(default_factory=list)
+    # Optional: let humans signed in through a trusted proxy read the
+    # dashboard without a bearer key.
+    browser: BrowserAuthConfig | None = None
+
+    @field_validator("previous_api_keys")
+    @classmethod
+    def _no_empty_previous_keys(cls, v: list[str]) -> list[str]:
+        if any(not key for key in v):
+            raise ValueError("previous_api_keys entries must not be empty")
+        return v
 
 
 class StalenessConfig(BaseModel):
@@ -94,6 +123,9 @@ class TailingConfig(BaseModel):
     api_key: str | None = None
     interval: int
     host_id: str
+    # PEM bundle of CAs to trust for an https url, in place of the system
+    # store. TLS certificates are always verified.
+    ca_file: str | None = None
 
 
 class ServerConfig(BaseModel):
