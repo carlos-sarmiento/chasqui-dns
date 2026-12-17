@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: uv sync --all-extras
+      - name: Run tests
+        run: uv run pytest tests/ -v
+
+  dnspoll:
+    name: Build dnspoll
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/dnspoll/go.mod
+          cache-dependency-path: cmd/dnspoll/go.sum
+      - name: Build
+        working-directory: cmd/dnspoll
+        run: |
+          go vet ./...
+          go build ./...
+
+  quickstart:
+    name: README quick start
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dig
+        run: sudo apt-get update && sudo apt-get install -y dnsutils
+      - name: Run the README quick start
+        run: |
+          # Extract the first bash block under "## Quick Start" and run it
+          # as written, from this checkout instead of a fresh clone.
+          awk '/^## Quick Start/{q=1} q&&/^```bash/{b=1;next} b&&/^```/{exit} b' README.md \
+            | sed -e '/^git clone /d' -e '/^cd chasqui-dns$/d' > "$RUNNER_TEMP/quickstart.sh"
+          cat "$RUNNER_TEMP/quickstart.sh"
+          bash -euo pipefail "$RUNNER_TEMP/quickstart.sh" | tee "$RUNNER_TEMP/out.txt"
+      - name: Check the answers
+        run: |
+          set -euo pipefail
+          cd demo
+          for i in $(seq 1 30); do
+            a=$(dig @127.0.0.1 -p 5053 +short static.example.test || true)
+            c=$(dig @127.0.0.1 -p 5053 +short whoami.example.test || true)
+            if [ "$a" = "192.0.2.10" ] && echo "$c" | grep -q '^demo-host.example.test'; then
+              echo "static: $a"; echo "container: $c"; exit 0
+            fi
+            sleep 2
+          done
+          echo "static: '$a'"; echo "container: '$c'"
+          docker compose logs
+          exit 1
+      - name: Stop the demo
+        if: always()
+        run: cd demo && docker compose down -v || true
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t chasqui-dns .
+      - name: Start in server mode
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint python chasqui-dns -c "import chasquidns"
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
+            git /repo --config /repo/.gitleaks.toml --log-opts=--all --redact -v

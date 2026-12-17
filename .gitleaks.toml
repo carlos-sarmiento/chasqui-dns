@@ -1,0 +1,6 @@
+# gitleaks configuration. The default rules apply; nothing is allowlisted.
+# Allow a test fixture here only after checking by hand that it is synthetic,
+# and list it by exact path.
+
+[extend]
+useDefault = true
