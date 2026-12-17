@@ -6,7 +6,7 @@
 ## Quick Start
 
 This runs one server and one sidecar on a single machine with Docker. It needs
-Docker with the Compose plugin and `dig` (from `dnsutils` or `bind-utils`).
+Docker with the Compose plugin (v2.23 or later) and `dig` (from `dnsutils` or `bind-utils`).
 
 ```bash
 git clone https://github.com/carlos-sarmiento/chasqui-dns.git
@@ -14,59 +14,17 @@ cd chasqui-dns
 docker build -t chasqui-dns .
 
 mkdir -p demo && cd demo
-API_KEY="$(openssl rand -hex 32)"
+export API_KEY="$(openssl rand -hex 32)"
 
-cat > server.yml <<EOF
-mode: server
-log_level: info
-listen:
-  api_port: 8080
-  api_bind: 0.0.0.0
-auth:
-  api_key: "$API_KEY"
-staleness:
-  stale_after: 90
-  remove_after: 300
-plugins:
-  dnsserver:
-    port: 5053
-    # Docker's embedded resolver: it knows the demo's container names and
-    # forwards everything else.
-    upstream_server_ip: 127.0.0.11
-    upstream_server_port: 53
-    forward_unmatched: true
-    upstream_cache_ttl: 30
-    rewritten_domains: {}
-    flatten_cnames: false
-    log_queries: true
-EOF
-
-cat > sidecar.yml <<EOF
-mode: sidecar
-log_level: info
-# host_id must be a full DNS name the server can resolve. Here it is the
-# sidecar's network alias in compose.yml; on a real host, use its own name.
-host_id: demo-host.example.test
-docker:
-  socket: unix:///var/run/docker.sock
-  label_prefix: "dns-sync."
-servers:
-  - url: http://chasqui-server:8080
-    api_key: "$API_KEY"
-heartbeat_interval: 30
-static_records:
-  - domain: static.example.test
-    record_type: A
-    target: 192.0.2.10
-    description: "Static record from the sidecar config"
-EOF
-
+# The configs are inline so that this also works with a remote Docker
+# daemon, where bind-mounted local files would not exist.
 cat > compose.yml <<'EOF'
 services:
   chasqui-server:
     image: chasqui-dns
-    volumes:
-      - ./server.yml:/app/config.yml:ro
+    configs:
+      - source: server
+        target: /app/config.yml
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:5053:5053/udp"
@@ -74,22 +32,69 @@ services:
     image: chasqui-dns
     depends_on: [chasqui-server]
     restart: unless-stopped
+    configs:
+      - source: sidecar
+        target: /app/config.yml
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       default:
         aliases: [demo-host.example.test]
-    volumes:
-      - ./sidecar.yml:/app/config.yml:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
   whoami:
     image: nginx:alpine
     labels:
       dns-sync.enable: "true"
       dns-sync.domains: "whoami.example.test"
       dns-sync.description: "Demo container"
+
+configs:
+  server:
+    content: |
+      mode: server
+      log_level: info
+      listen:
+        api_port: 8080
+        api_bind: 0.0.0.0
+      auth:
+        api_key: "${API_KEY}"
+      staleness:
+        stale_after: 90
+        remove_after: 300
+      plugins:
+        dnsserver:
+          port: 5053
+          # Docker's embedded resolver: it knows the demo's container
+          # names and forwards everything else.
+          upstream_server_ip: 127.0.0.11
+          upstream_server_port: 53
+          forward_unmatched: true
+          upstream_cache_ttl: 30
+          rewritten_domains: {}
+          flatten_cnames: false
+          log_queries: true
+  sidecar:
+    content: |
+      mode: sidecar
+      log_level: info
+      # host_id must be a full DNS name the server can resolve. Here it is
+      # the sidecar's network alias above; on a real host, use its own name.
+      host_id: demo-host.example.test
+      docker:
+        socket: unix:///var/run/docker.sock
+        label_prefix: "dns-sync."
+      servers:
+        - url: http://chasqui-server:8080
+          api_key: "${API_KEY}"
+      heartbeat_interval: 30
+      static_records:
+        - domain: static.example.test
+          record_type: A
+          target: 192.0.2.10
+          description: "Static record from the sidecar config"
 EOF
 
 docker compose up -d
-sleep 5
+sleep 10
 dig @127.0.0.1 -p 5053 +short static.example.test   # 192.0.2.10
 dig @127.0.0.1 -p 5053 +short whoami.example.test   # CNAME to demo-host.example.test
 curl -s -H "Authorization: Bearer $API_KEY" http://127.0.0.1:8080/api/v1/records

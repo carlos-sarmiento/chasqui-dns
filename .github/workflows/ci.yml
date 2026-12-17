@@ -42,27 +42,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install dig
-        run: sudo apt-get update && sudo apt-get install -y dnsutils
       - name: Run the README quick start
         run: |
           # Extract the first bash block under "## Quick Start" and run it
           # as written, from this checkout instead of a fresh clone.
           awk '/^## Quick Start/{q=1} q&&/^```bash/{b=1;next} b&&/^```/{exit} b' README.md \
-            | sed -e '/^git clone /d' -e '/^cd chasqui-dns$/d' > "$RUNNER_TEMP/quickstart.sh"
+            | sed -e '/^git clone /d' -e '/^cd chasqui-dns$/d' -e '/^dig /d' -e '/^curl /d' \
+            > "$RUNNER_TEMP/quickstart.sh"
           cat "$RUNNER_TEMP/quickstart.sh"
           bash -euo pipefail "$RUNNER_TEMP/quickstart.sh" | tee "$RUNNER_TEMP/out.txt"
       - name: Check the answers
         run: |
           set -euo pipefail
           cd demo
-          for i in $(seq 1 30); do
-            a=$(dig @127.0.0.1 -p 5053 +short static.example.test || true)
-            c=$(dig @127.0.0.1 -p 5053 +short whoami.example.test || true)
+          # Query from inside the demo network, so this works whether the
+          # job runs on the Docker host or in a container beside it.
+          q() { docker run --rm --network demo_default alpine:3 sh -c \
+                  "apk add -q bind-tools >/dev/null && dig @chasqui-server -p 5053 +short $1" || true; }
+          docker pull -q alpine:3 >/dev/null
+          for i in $(seq 1 20); do
+            a=$(q static.example.test)
+            c=$(q whoami.example.test)
             if [ "$a" = "192.0.2.10" ] && echo "$c" | grep -q '^demo-host.example.test'; then
               echo "static: $a"; echo "container: $c"; exit 0
             fi
-            sleep 2
+            sleep 3
           done
           echo "static: '$a'"; echo "container: '$c'"
           docker compose logs
@@ -90,7 +94,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
       - name: gitleaks
         run: |
-          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:latest \
-            git /repo --config /repo/.gitleaks.toml --log-opts=--all --redact -v
+          go install github.com/zricethezav/gitleaks/v8@v8.30.1
+          "$(go env GOPATH)/bin/gitleaks" git . --config .gitleaks.toml --log-opts=--all --redact -v
